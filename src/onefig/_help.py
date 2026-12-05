@@ -1,18 +1,19 @@
 from __future__ import annotations
 
+import dataclasses
 import enum
 import shutil
 import textwrap
 from collections.abc import Sequence
-from typing import Any, Literal, Union, get_args, get_origin
+from typing import Any, Literal, Optional, Union, get_args, get_origin
 
 from pydantic import BaseModel
 from pydantic.fields import FieldInfo
 
 from onefig._diff import MISSING
-from onefig._overrides import resolve_keys
+from onefig._overrides import _union_of, resolve_keys
 from onefig._traits import FieldTrait, trait_text, traits_of
-from onefig._union import UnionInfo, union_info
+from onefig._union import UnionInfo, field_types, is_config_class
 
 try:
     from types import UnionType  # Python 3.10+
@@ -31,9 +32,10 @@ FieldEntry = tuple[str, str, FieldInfo, Any]
 def format_help(model: BaseModel, title: str | None = None) -> str:
     """Render a schema-aware help block for a :class:`ConfigModel` instance.
 
-    Each nested :class:`ConfigModel` becomes its own boxed sub-panel titled
-    by its dotted path; the top panel lists scalar fields directly on the
-    model. When a leaf field name is unambiguous as a CLI override, it is
+    Each nested model or dataclass becomes its own boxed sub-panel titled by
+    its dotted path; the top panel lists scalar fields directly on the model. A
+    tagged union's panel follows its current variant, and an unset optional union
+    is listed by its tag. When a leaf field name is unambiguous as a CLI override, it is
     shown as ``<leaf> (<full.path>)``; otherwise the full dotted path is
     shown alone.
 
@@ -84,28 +86,37 @@ def _resolve_width() -> int:
 
 
 def _walk(
-    model: BaseModel,
+    node: Any,
     prefix: str,
     groups: list[tuple[str, list[FieldEntry]]],
     lead: Sequence[FieldEntry] = (),
 ) -> None:
-    """Append ``(panel_title, field entries)`` for ``model`` and each nested model.
+    """Append ``(panel_title, field entries)`` for ``node`` and each nested node.
 
-    The first group has an empty title and holds the top-level scalar fields; each
-    nested model follows as its own group, titled by its dotted path. ``lead`` is a
-    tagged union's synthesized tag entry, which replaces a variant's own tag field.
+    A node is a model or dataclass instance. The first group has an empty title and
+    holds the top-level scalar fields; each nested node follows as its own group,
+    titled by its dotted path. ``lead`` is a tagged union's synthesized tag entry,
+    which replaces a variant's own tag field.
     """
     local: list[FieldEntry] = list(lead)
     lead_names = {entry[0] for entry in lead}
-    nested: list[tuple[str, BaseModel, list[FieldEntry]]] = []
-    for name, info in type(model).model_fields.items():
+    nested: list[tuple[str, Any, list[FieldEntry]]] = []
+    for name, info in _field_infos(node):
         if name in lead_names:
             continue
         full = f"{prefix}{name}"
-        value = getattr(model, name)
-        if isinstance(value, BaseModel):
-            union = union_info(info)
-            tag_entry = [] if union is None else [_tag_entry(full, info, union, value)]
+        value = getattr(node, name)
+        union, nullable = _union_of(info)
+        if union is not None and value is None:  # an unset optional union
+            local.append(
+                _tag_entry(full, info, union, None, nullable, f"{name}.{union.tag}")
+            )
+        elif is_config_class(type(value)):
+            tag_entry = (
+                []
+                if union is None
+                else [_tag_entry(full, info, union, value, nullable, union.tag)]
+            )
             nested.append((full, value, tag_entry))
         else:
             local.append((name, full, info, value))
@@ -114,20 +125,59 @@ def _walk(
         _walk(child, full + ".", groups, child_lead)
 
 
+def _field_infos(node: Any) -> list[tuple[str, FieldInfo]]:
+    """A model's fields, or a dataclass's fields described as Pydantic would."""
+    if isinstance(node, BaseModel):
+        return list(type(node).model_fields.items())
+    from onefig._docs import field_docs  # _docs imports this module
+
+    types = field_types(type(node))
+    docs = field_docs(type(node))
+    infos: list[tuple[str, FieldInfo]] = []
+    for f in dataclasses.fields(node):
+        default: dict[str, Any] = {}
+        if f.default is not dataclasses.MISSING:
+            default["default"] = f.default
+        elif f.default_factory is not dataclasses.MISSING:
+            default["default_factory"] = f.default_factory
+        description = f.metadata.get("description") or docs.get(f.name)
+        info = FieldInfo(annotation=types[f.name], description=description, **default)
+        infos.append((f.name, info))
+    return infos
+
+
 def _tag_entry(
-    full: str, info: FieldInfo, union: UnionInfo, value: BaseModel
+    full: str,
+    info: FieldInfo,
+    union: UnionInfo,
+    value: Any,
+    nullable: bool,
+    label: str,
 ) -> FieldEntry:
-    """Synthesize the help entry for a tagged union's tag, which is not a field."""
-    default = union.tag_of(info.default) if info.default is not None else None
-    tag_info = FieldInfo(
-        annotation=Literal[tuple(union.variants)],  # type: ignore[arg-type]
-        default=default,
-        description=(
-            f"Selects the variant; switch with {full}.{union.tag}=<tag>, or set "
-            "a field only one variant has."
-        ),
+    """Synthesize the help entry for a tagged union's tag, which is not a field.
+
+    ``label`` names the entry in its panel: the tag in the union's own panel, or
+    ``<field>.<tag>`` for an unset union listed in its parent's.
+    """
+    tags: Any = Literal[tuple(union.variants)]  # type: ignore[valid-type]
+    default = (
+        None if info.is_required() else info.get_default(call_default_factory=True)
     )
-    return (union.tag, f"{full}.{union.tag}", tag_info, union.tag_of(value))
+    description = (
+        f"Selects the variant; switch with {full}.{union.tag}=<tag>, or set a field "
+        "only one variant has."
+    )
+    if nullable:
+        tags = Optional[tags]
+    if nullable and value is not None:
+        description += f" Clear it with {full}=null."
+    tag_info = FieldInfo(
+        annotation=tags,
+        default=None if default is None else union.tag_of(default),
+        description=description,
+    )
+    current = None if value is None else union.tag_of(value)
+    return (label, f"{full}.{union.tag}", tag_info, current)
 
 
 def _render_field_lines(

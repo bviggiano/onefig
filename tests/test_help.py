@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import enum
 import inspect
 from typing import Literal, Optional, Union
@@ -327,6 +328,42 @@ def test_a_literal_tagged_union_lists_its_tag_once() -> None:
     assert "name : Literal['mean', 'max'] = 'max'" in out
     assert out.count("name : ") == 1
     assert "k : int = 1" in out
+
+
+@dataclasses.dataclass
+class _Ratio:
+    ratio: float = dataclasses.field(
+        default=0.1, metadata={"description": "Fraction of the run."}
+    )
+    name: Literal["ratio"] = "ratio"
+
+
+@dataclasses.dataclass
+class _Steps:
+    steps: int = 10
+    """Steps to warm up over."""
+    name: Literal["steps"] = "steps"
+
+
+@dataclasses.dataclass
+class _Cosine:
+    warmup: Optional[Union[_Ratio, _Steps]] = None  # noqa: UP007, UP045
+
+
+class _Scheduled(ConfigModel):
+    scheduler: _Cosine = _Cosine()
+
+
+def test_dataclasses_and_their_unions_get_panels() -> None:
+    out = format_help(_Scheduled(scheduler=_Cosine(warmup=_Ratio())))
+    assert "╭─ scheduler.warmup " in out
+    assert "name : Literal['ratio', 'steps'] | None = 'ratio'" in out
+    assert "ratio : float = 0.1" in out and "Fraction of the run." in out
+    out = format_help(_Scheduled(scheduler=_Cosine(warmup=_Steps())))
+    assert "steps : int = 10" in out and "Steps to warm up over." in out
+    unset = format_help(_Scheduled())  # listed by its tag in the parent's panel
+    assert "╭─ scheduler " in unset and "╭─ scheduler.warmup" not in unset
+    assert "warmup.name : Literal['ratio', 'steps'] | None = None" in unset
 
 
 class _Base(ConfigModel):
