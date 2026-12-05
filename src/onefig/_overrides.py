@@ -29,15 +29,18 @@ def apply_overrides(
     resolve against the new variant, so ``optimizer.name=sgd momentum=0.5``
     works in either order. Re-sending the current tag keeps the node's values.
 
+    Tags resolve outermost first, so a tag inside a union names a variant of
+    the union its parent switches to.
+
     The tag may also be left implied: a key that names the union and a field of
     only one variant (``optimizer.momentum=0.5``, but not a bare ``momentum``)
     switches to that variant, as if its tag had been given. A key the current
     variant already has never switches. Every other key into the union must then
-    be a field of that variant too; otherwise the variant is ambiguous and the tag
-    has to be given explicitly.
+    be a field of that variant too, and no other union inside or around it may be
+    switched in the same command; otherwise the tag has to be given explicitly.
 
-    An optional node cleared with ``path=null`` cannot be combined with keys
-    inside it.
+    An optional union is cleared with ``path=null``, its full path only, which
+    accepts no other value and cannot be combined with keys inside it.
 
     All overrides are merged into the config and validated in a **single
     pass**, so a ``model_validator`` (e.g. a cross-field ``lo < hi`` check)
@@ -52,61 +55,57 @@ def apply_overrides(
 
     Raises:
         ValueError: If a leaf-name key matches multiple paths, (when ``strict``)
-            a key matches no path, keys imply different variants of one union,
-            or a cleared node is also set.
+            a key matches no path, keys imply a variant unclearly, or a cleared
+            union is given a value or also set.
         FrozenConfigError: If ``model`` is frozen.
         pydantic.ValidationError: If the merged config fails validation,
             including a switch to an unknown tag.
     """
-    unions = _tag_paths(model)
-    switches: dict[str, Any] = {}
-    rest: dict[str, Any] = {}
-    candidates = resolve_keys(model)
-    for key, value in args.items():
-        paths = candidates.get(key)
-        if paths is not None and len(paths) == 1 and paths[0] in unions:
-            switches[paths[0]] = value
-        else:
-            rest[key] = value
-
-    if switches:
-        _check_unfrozen(model)
     data = model.model_dump()
-    switched: dict[str, type] = {}
-    named: dict[str, Any] = {}
-    tags: dict[str, tuple[UnionInfo, Any]] = {}  # node path -> (union, new tag)
-    for path in switches:
-        node_path, tag = path.rsplit(".", 1)
-        new_tag = named[node_path] = switches[path]
-        tags[node_path] = (unions[path], new_tag)
-        if _current_tag(data, node_path, tag) != new_tag:
-            variant = unions[path].variants.get(new_tag)
-            if variant is None:  # unknown tag: report it as the validation error
+    pending = dict(args)
+    switched: dict[str, type] = {}  # node path -> the variant it switches to
+    named: dict[str, Any] = {}  # node path -> the tag given for it
+    unknown_tag = False
+    while True:
+        # Outermost first: an inner tag names a variant of the switched parent.
+        candidates = resolve_keys(model, switched=switched)
+        unions = _tag_paths(model, switched)
+        found = {}
+        for key in pending:
+            paths = candidates.get(key)
+            if paths is not None and len(paths) == 1 and paths[0] in unions:
+                found[key] = paths[0]
+        if not found:
+            break
+        _check_unfrozen(model)
+        depth = min(path.count(".") for path in found.values())
+        for key, path in found.items():
+            if path.count(".") != depth:
+                continue
+            node_path, tag = path.rsplit(".", 1)
+            new_tag = named[node_path] = pending.pop(key)
+            if _current_tag(data, node_path, tag) != new_tag:
                 _assign_in_mapping(data, node_path.split("."), {tag: new_tag})
-                type(model).model_validate(data)
-            else:
-                switched[node_path] = variant
+                variant = unions[path].variants.get(new_tag)
+                if variant is None:
+                    unknown_tag = True
+                else:
+                    switched[node_path] = variant
 
-    implied = _implied_variants(model, rest, candidates, switched, named)
+    live = candidates
+    implied = _implied_variants(model, pending, live, switched, named)
+    if unknown_tag:  # reported as the validation error
+        type(model).model_validate(data)
     if implied:
         _check_unfrozen(model)
-    for node_path, (info, tag) in implied.items():
-        tags[node_path] = (info, tag)
-        switched[node_path] = info.variants[tag]
-    # Outer nodes first: resetting a node discards the tags already set inside it,
-    # so a tag inside a switched node is set again, even one it already had.
-    for node_path in sorted(tags, key=lambda p: p.count(".")):
-        info, new_tag = tags[node_path]
-        if any(node_path.startswith(f"{outer}.") for outer in switched):
-            switched[node_path] = info.variants[new_tag]
-        if node_path in switched:
-            _assign_in_mapping(data, node_path.split("."), {info.tag: new_tag})
-
-    live = resolve_keys(model, switched=switched) if switched else candidates
-    _check_not_rerouted(rest, candidates, live)
-    resolved = _resolve_override_paths(live, rest, strict=strict)
-    _check_cleared(resolved, [*switches, *switched])
-    if not resolved and not switches:
+        for node_path, (info, tag) in implied.items():
+            _assign_in_mapping(data, node_path.split("."), {info.tag: tag})
+            switched[node_path] = info.variants[tag]
+        live = resolve_keys(model, switched=switched)
+        _check_not_rerouted(pending, candidates, live)
+    resolved = _resolve_override_paths(live, pending, strict=strict)
+    _check_cleared(model, switched, resolved, [*named, *switched])
+    if not resolved and not named:
         return
     _check_unfrozen(model)
     # Merge every override into a plain mapping, then re-validate the whole config
@@ -156,29 +155,23 @@ def _resolve_override_paths(
 def _implied_variants(
     model: BaseModel,
     keys: Mapping[str, Any],
-    candidates: dict[str, list[str]],
+    live: dict[str, list[str]],
     switched: Mapping[str, type],
     named: Mapping[str, Any],
 ) -> dict[str, tuple[UnionInfo, str]]:
     """Map each union node whose variant the override keys imply to its new tag.
 
     A key no current variant has, that names a union and a field of exactly one of
-    its variants, implies that variant. ``named`` holds the tags given explicitly.
+    its variants, implies that variant. ``live`` resolves keys against the tree as
+    switched so far, and ``named`` holds the tags given explicitly.
 
     Raises:
         ValueError: If keys imply different variants of one node, a key implies a
-            variant other than the one named, or a key has no single variant.
+            variant other than the one named, a key has no single variant, or
+            another union inside or around the implied one is also switched.
     """
     nodes = _variant_fields(model, switched)
-    live = resolve_keys(model, switched=switched) if switched else candidates
-    owners = {
-        key: [
-            (node, rel, tag)
-            for node, rel in places
-            for tag in _holding(nodes, node, rel)
-        ]
-        for key, places in _variant_keys(nodes).items()
-    }
+    owners = _owners(nodes)
 
     picks: dict[str, tuple[str, str]] = {}  # node -> (tag, the key that implied it)
     unresolved = [key for key in keys if key not in live and key in owners]
@@ -217,6 +210,27 @@ def _implied_variants(
                 f"{node!r} ({variants}). Set {node}.{nodes[node][0].tag}=<tag> "
                 "explicitly."
             )
+    busy = {*named, *switched, *picks}
+    for node, (tag, picker) in picks.items():
+        tag_field = nodes[node][0].tag
+        other = next((b for b in busy if b != node and _nested(b, node)), None)
+        if other is None:  # a key set inside a union nested in this one
+            other = next(
+                (
+                    inner
+                    for key in keys
+                    for path in live.get(key, ())[:1]
+                    for inner in nodes
+                    if inner.startswith(f"{node}.") and path.startswith(f"{inner}.")
+                ),
+                None,
+            )
+        if other is not None:
+            raise ValueError(
+                f"Override key {picker!r} implies the {tag!r} variant of {node!r}, "
+                f"but the union {other!r} inside or around it is set in the same "
+                f"command. Set {node}.{tag_field}=<tag> explicitly."
+            )
     for node, (tag, picker) in picks.items():
         for key in keys:
             rel = _field_under(key, node, live, owners)
@@ -231,18 +245,23 @@ def _implied_variants(
     return {node: (nodes[node][0], tag) for node, (tag, _) in picks.items()}
 
 
+def _nested(a: str, b: str) -> bool:
+    """Whether one of two node paths lies inside the other."""
+    return a.startswith(f"{b}.") or b.startswith(f"{a}.")
+
+
 def _check_not_rerouted(
     keys: Mapping[str, Any],
     before: dict[str, list[str]],
     after: dict[str, list[str]],
 ) -> None:
-    """Refuse a key that a variant switch moves from one field to another."""
+    """Refuse a key that an implied variant switch moves to another field."""
     for key in keys:
         old, new = before.get(key), after.get(key)
         if old and new and len(old) == 1 and len(new) == 1 and old != new:
             raise ValueError(
                 f"Override key {key!r} names {old[0]!r}, but {new[0]!r} once the "
-                "variants switch. Use the full dotted path instead."
+                "implied variants switch. Use the full dotted path instead."
             )
 
 
@@ -286,6 +305,24 @@ def _variant_keys(
     return {key: list(places) for key, places in out.items()}
 
 
+def _owners(
+    nodes: dict[str, tuple[UnionInfo, dict[str, set[str]]]],
+) -> dict[str, list[tuple[str, str, str]]]:
+    """Map each key into a union's variants to the ``(node, field, tag)`` it names.
+
+    A key that is a full path names only that path, as full paths beat suffixes.
+    """
+    owners = {}
+    for key, places in _variant_keys(nodes).items():
+        exact = [(node, rel) for node, rel in places if f"{node}.{rel}" == key]
+        owners[key] = [
+            (node, rel, tag)
+            for node, rel in exact or places
+            for tag in _holding(nodes, node, rel)
+        ]
+    return owners
+
+
 def _holding(
     nodes: dict[str, tuple[UnionInfo, dict[str, set[str]]]], node: str, rel: str
 ) -> list[str]:
@@ -314,22 +351,40 @@ def implied_keys(model: BaseModel) -> dict[str, str]:
     Such a key names a union and a field that only one of its variants has, and
     that the current variant lacks.
     """
-    nodes = _variant_fields(model, {})
     live = resolve_keys(model)
     out: dict[str, str] = {}
-    for key, places in _variant_keys(nodes).items():
-        holders = {
-            (node, tag) for node, rel in places for tag in _holding(nodes, node, rel)
-        }
-        if key not in live and len(holders) == 1:
-            node, rel = places[0]
+    for key, owners in _owners(_variant_fields(model, {})).items():
+        if key not in live and len({(node, tag) for node, _, tag in owners}) == 1:
+            node, rel, _ = owners[0]
             out[key] = f"{node}.{rel}"
     return out
 
 
-def _check_cleared(resolved: list[tuple[str, Any]], touched: list[str]) -> None:
-    """Refuse to clear a node (``path=null``) while also setting a key inside it."""
-    paths = [path for path, _ in resolved] + touched
+def _check_cleared(
+    model: BaseModel,
+    switched: Mapping[str, type],
+    resolved: list[tuple[str, Any]],
+    touched: list[str],
+) -> None:
+    """Refuse a clear path given a value, or a node cleared while set inside.
+
+    ``touched`` holds the union nodes whose tag this command sets.
+    """
+    walked = list(_iter_full_paths(model, "", switched))
+    tag_fields = {
+        path.rsplit(".", 1)[0]: info.tag
+        for path, info in walked
+        if isinstance(info, UnionInfo)
+    }
+    clear = {path for path, info in walked if info is _CLEAR}
+    for path, value in resolved:
+        if path in clear and value is not None:
+            raise ValueError(
+                f"{path!r} only accepts null, which clears it; choose a variant "
+                f"with {path}.{tag_fields.get(path, 'name')}=<tag> instead."
+            )
+    paths = [path for path, _ in resolved]
+    paths += [f"{node}.{tag_fields.get(node, 'name')}" for node in touched]
     for cleared, value in resolved:
         if value is not None:
             continue
@@ -413,11 +468,13 @@ def resolve_keys(
     return out
 
 
-def _tag_paths(model: BaseModel) -> dict[str, UnionInfo]:
+def _tag_paths(
+    model: BaseModel, switched: Mapping[str, type] | None = None
+) -> dict[str, UnionInfo]:
     """Map the tag path of every tagged-union field (``optimizer.name``) to its info."""
     return {
         path: info
-        for path, info in _iter_full_paths(model, "", {})
+        for path, info in _iter_full_paths(model, "", switched or {})
         if isinstance(info, UnionInfo)
     }
 

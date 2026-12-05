@@ -27,7 +27,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 from typing_extensions import Self
 
 from onefig._errors import ConfigError
-from onefig._overrides import apply_overrides, implied_keys, resolve_keys
+from onefig._overrides import _tag_paths, apply_overrides, implied_keys, resolve_keys
 from onefig.model import ConfigModel
 
 # Distributions that draw from a numeric [min, max] range.
@@ -365,6 +365,29 @@ class WandbSweepConfig(ConfigModel):
     def _leaf_parameters(self) -> Iterator[tuple[str, SweepParameter]]:
         return _leaves(self.parameters, "")
 
+    def _joint_problems(self, base: ConfigModel) -> list[str]:
+        """Problems that only the parameters together show, whatever their values.
+
+        Keys that imply conflicting tagged-union variants are such a problem. Each
+        combination of the swept tags is tried, with the other parameters at their
+        first value.
+        """
+        tag_paths = set(_tag_paths(base))
+        leaves = list(self._leaf_parameters())
+        choices = []
+        for path, param in leaves:
+            values = [value for value, _ in param.candidate_values()]
+            choices.append(values if path in tag_paths else values[:1])
+        for combination in product(*choices):
+            trial = base.model_copy(deep=True)
+            try:
+                apply_overrides(trial, dict(zip((p for p, _ in leaves), combination)))
+            except ValidationError:
+                continue  # these values may be invalid together; others need not be
+            except ValueError as exc:
+                return [f"the parameters conflict: {_reason(exc)}"]
+        return []
+
     def validate_against(
         self, base: ConfigModel, *, logged_metrics: Iterable[str] | None = None
     ) -> None:
@@ -396,19 +419,7 @@ class WandbSweepConfig(ConfigModel):
                         f"{path} {role}={value!r} is rejected: {_reason(exc)}"
                     )
         if not problems:
-            # The parameters together: keys that imply conflicting tagged-union
-            # variants fail whatever their values, so one trial finds them.
-            trial = base.model_copy(deep=True)
-            first = {
-                path: next(iter(param.candidate_values()))[0]
-                for path, param in self._leaf_parameters()
-            }
-            try:
-                apply_overrides(trial, first)
-            except ValidationError:
-                pass  # this pairing of values may be invalid; others need not be
-            except ValueError as exc:
-                problems.append(f"the parameters conflict: {_reason(exc)}")
+            problems.extend(self._joint_problems(base))
         if logged_metrics is not None and self.metric is not None:
             names = set(logged_metrics)
             if self.metric.name not in names:

@@ -375,6 +375,13 @@ class _Warmed(ConfigModel):
             {"warmup.steps": {"values": [5]}, "warmup.name": {"values": ["ratio"]}},
             "was given",
         ),
+        (  # every tag is checked, not only the first
+            {
+                "warmup.steps": {"values": [5]},
+                "warmup.name": {"values": ["steps", "ratio"]},
+            },
+            "was given",
+        ),
     ],
 )
 def test_validate_against_checks_the_parameters_together(

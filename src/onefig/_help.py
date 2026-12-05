@@ -51,8 +51,9 @@ def format_help(model: BaseModel, title: str | None = None) -> str:
     text_width = width - 4  # exclude '│ ' on the left and ' │' on the right
 
     groups: list[tuple[str, list[FieldEntry]]] = []
-    _walk(model, prefix="", groups=groups)
-    leaf_unique = {key: len(paths) == 1 for key, paths in resolve_keys(model).items()}
+    keys = resolve_keys(model)
+    _walk(model, "", groups, keys)
+    leaf_unique = {key: len(paths) == 1 for key, paths in keys.items()}
 
     panels: list[str] = []
 
@@ -89,14 +90,16 @@ def _walk(
     node: Any,
     prefix: str,
     groups: list[tuple[str, list[FieldEntry]]],
+    keys: dict[str, list[str]],
     lead: Sequence[FieldEntry] = (),
 ) -> None:
     """Append ``(panel_title, field entries)`` for ``node`` and each nested node.
 
     A node is a model or dataclass instance. The first group has an empty title and
     holds the top-level scalar fields; each nested node follows as its own group,
-    titled by its dotted path. ``lead`` is a tagged union's synthesized tag entry,
-    which replaces a variant's own tag field.
+    titled by its dotted path. ``keys`` are the override keys, from
+    :func:`resolve_keys`. ``lead`` is a tagged union's synthesized tag entry, which
+    replaces a variant's own tag field.
     """
     local: list[FieldEntry] = list(lead)
     lead_names = {entry[0] for entry in lead}
@@ -108,21 +111,23 @@ def _walk(
         value = getattr(node, name)
         union, nullable = _union_of(info)
         if union is not None and value is None:  # an unset optional union
-            local.append(
-                _tag_entry(full, info, union, None, nullable, f"{name}.{union.tag}")
-            )
+            label = f"{name}.{union.tag}"
+            local.append(_tag_entry(full, info, union, None, nullable, False, label))
         elif is_config_class(type(value)):
+            clearable = nullable and keys.get(full) == [full]  # no other key has it
             tag_entry = (
                 []
                 if union is None
-                else [_tag_entry(full, info, union, value, nullable, union.tag)]
+                else [
+                    _tag_entry(full, info, union, value, nullable, clearable, union.tag)
+                ]
             )
             nested.append((full, value, tag_entry))
         else:
             local.append((name, full, info, value))
     groups.append((prefix.rstrip("."), local))
     for full, child, child_lead in nested:
-        _walk(child, full + ".", groups, child_lead)
+        _walk(child, full + ".", groups, keys, child_lead)
 
 
 def _field_infos(node: Any) -> list[tuple[str, FieldInfo]]:
@@ -154,12 +159,14 @@ def _tag_entry(
     union: UnionInfo,
     value: Any,
     nullable: bool,
+    clearable: bool,
     label: str,
 ) -> FieldEntry:
     """Synthesize the help entry for a tagged union's tag, which is not a field.
 
-    ``label`` names the entry in its panel: the tag in the union's own panel, or
-    ``<field>.<tag>`` for an unset union listed in its parent's.
+    ``clearable`` says that ``<full>=null`` clears the union. ``label`` names the
+    entry in its panel: the tag in the union's own panel, or ``<field>.<tag>`` for
+    an unset union listed in its parent's.
     """
     tags: Any = Literal[tuple(union.variants)]  # type: ignore[valid-type]
     takes_data = getattr(info, "default_factory_takes_validated_data", False)
@@ -174,7 +181,7 @@ def _tag_entry(
     )
     if nullable:
         tags = Optional[tags]
-    if nullable and value is not None:
+    if clearable:
         description += f" Clear it with {full}=null."
     tag_info = FieldInfo(
         annotation=tags,

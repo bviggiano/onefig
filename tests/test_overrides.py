@@ -502,6 +502,8 @@ def test_completion_offers_the_keys_that_imply_a_variant() -> None:
     offered = completion_candidates(_Run(scheduler=_Cosine(warmup=_Ratio(0.1))))
     assert {"warmup.steps=", "scheduler.warmup.steps=", "pause.until="} <= set(offered)
     assert "steps=" not in offered and "pause.steps=" not in offered
+    # a full path beats the other unions' suffixes, as when it is applied
+    assert "warmup.steps=" in completion_candidates(_Nested())
 
 
 def test_field_types_resolve_a_name_defined_later(
@@ -541,6 +543,12 @@ class _Y:
 
 
 @dataclass
+class _Z:
+    zv: int = 0
+    name: Literal["z"] = "z"
+
+
+@dataclass
 class _A:
     inner: Union[_X, _Y] = dataclasses.field(default_factory=_X)  # noqa: UP007
     name: Literal["a"] = "a"
@@ -548,7 +556,7 @@ class _A:
 
 @dataclass
 class _B:
-    inner: Union[_X, _Y] = dataclasses.field(default_factory=_X)  # noqa: UP007
+    inner: Union[_X, _Z] = dataclasses.field(default_factory=_X)  # noqa: UP007
     b_only: int = 0
     name: Literal["b"] = "b"
 
@@ -569,21 +577,31 @@ class _Nested(ConfigModel):
     pause: Union[_Ratio, _Hold] = _Ratio(0.1)  # noqa: UP007
     warmup: Optional[Union[_Ratio, _Steps]] = _Ratio(0.1)  # noqa: UP007, UP045
     tally: _Tally = _Tally()
+
+
+class _Pair(ConfigModel):
     first: _Cosine = _Cosine()
     second: _Cosine = _Cosine()
 
 
 @pytest.mark.parametrize(
-    "args",
+    ("args", "expected"),
     [
-        ["outer.b_only=2", "outer.inner.name=y"],
-        ["outer.inner.name=y", "outer.b_only=2"],
+        # an inner tag only the new outer variant has
+        (["outer.name=b", "outer.inner.name=z"], ("outer", _B(inner=_Z()))),
+        (["outer.inner.name=z", "outer.name=b"], ("outer", _B(inner=_Z()))),
+        # the tag names the variant; pause.steps is then its full path
+        (["pause.name=hold", "pause.steps=2"], ("pause", _Hold(2))),
+        # a full path beats the suffixes of the other unions' paths
+        (["warmup.steps=5"], ("warmup", _Steps(5))),
     ],
 )
-def test_an_implied_variant_keeps_a_tag_given_inside_it(args: list[str]) -> None:
+def test_switches_resolve_outermost_first(
+    args: list[str], expected: tuple[str, object]
+) -> None:
     cfg = _Nested()
     cfg.update_from_cli(args)
-    assert cfg.outer == _B(inner=_Y(), b_only=2)
+    assert getattr(cfg, expected[0]) == expected[1]
 
 
 def test_a_clearable_union_does_not_take_over_other_keys() -> None:
@@ -592,6 +610,7 @@ def test_a_clearable_union_does_not_take_over_other_keys() -> None:
     assert cfg.tally.pause.warmup == 7 and cfg.warmup == _Ratio(0.1)
     cfg.update_from_cli(["warmup=null"])
     assert cfg.tally.pause.warmup is None and cfg.warmup == _Ratio(0.1)
+    assert "Clear it with warmup=null" not in cfg.format_help()
 
 
 @pytest.mark.parametrize(
@@ -599,11 +618,33 @@ def test_a_clearable_union_does_not_take_over_other_keys() -> None:
     [
         # pause.steps is tally.pause.steps until pause.until switches ``pause``
         (["pause.until=4", "pause.steps=2"], "Use the full dotted path"),
-        # a field of the same variant under several unions
-        (["warmup.steps=5"], "Ambiguous override key 'warmup.steps'"),
+        # a variant implied around, or inside, another union being switched
+        (["outer.b_only=2", "outer.inner.name=z"], "Set outer.name=<tag> explicitly"),
+        (["outer.inner.name=y", "outer.b_only=2"], "Set outer.name=<tag> explicitly"),
+        (["outer.b_only=2", "outer.inner.xv=5"], "Set outer.name=<tag> explicitly"),
+        (["outer.name=b", "outer.inner.zv=3"], "Set outer.inner.name=<tag> explicit"),
     ],
 )
-def test_an_implied_variant_never_reroutes_a_key(args: list[str], match: str) -> None:
+def test_an_implied_variant_is_refused_next_to_another_switch(
+    args: list[str], match: str
+) -> None:
     cfg = _Nested()
     with pytest.raises(ValueError, match=match):
         cfg.update_from_cli(args)
+    assert cfg == _Nested()
+
+
+@pytest.mark.parametrize(
+    ("args", "match"),
+    [
+        (["warmup.steps=5"], "Ambiguous override key 'warmup.steps'"),
+        ([("first.warmup", {"name": "ratio", "ratio": 0.5})], "only accepts null"),
+    ],
+)
+def test_unclear_union_keys_are_refused(args: list, match: str) -> None:
+    cfg = _Pair()
+    with pytest.raises(ValueError, match=match):
+        if isinstance(args[0], tuple):
+            cfg.update_from_args(dict(args))
+        else:
+            cfg.update_from_cli(args)
