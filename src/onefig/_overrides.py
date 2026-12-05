@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Iterator, Mapping
-from typing import Any
+from typing import Annotated, Any, get_args, get_origin
 
 from pydantic import BaseModel
+from pydantic.fields import FieldInfo
 
 from onefig._errors import FROZEN_HINT, FrozenConfigError
-from onefig._union import UnionInfo, union_info
+from onefig._union import UnionInfo, field_types, is_config_class, union_info
 
 
 def apply_overrides(
@@ -173,7 +174,11 @@ def resolve_keys(
         Mapping from override key to a list of candidate dotted paths
         (``len == 1`` means unambiguous).
     """
-    full_paths = [path for path, _ in _iter_full_paths(model, "", switched or {})]
+    # A union whose tag is a Literal field yields its tag path twice: once as the
+    # tag, once as that field
+    full_paths = list(
+        dict.fromkeys(path for path, _ in _iter_full_paths(model, "", switched or {}))
+    )
     full_set = set(full_paths)
 
     out: dict[str, list[str]] = {p: [p] for p in full_paths}
@@ -195,45 +200,53 @@ def _tag_paths(model: BaseModel) -> dict[str, UnionInfo]:
 _LEAF = object()
 
 
-def _children(node: Any) -> list[tuple[str, Any, UnionInfo | None]] | None:
-    """Return ``(name, child, union info)`` per field of a structured node.
+def _children(node: Any) -> list[tuple[str, Any, UnionInfo | None, bool]] | None:
+    """Return ``(name, child, union info, nullable)`` per field of a structured node.
 
     A node is a live model or dataclass instance, or a model or dataclass *class*
     (a just-switched variant, whose children come from its field annotations).
-    Anything else is a leaf (``None``).
+    Anything else is a leaf (``None``). ``nullable`` marks a tagged union that
+    also accepts ``None``.
     """
     if isinstance(node, type):
         if issubclass(node, BaseModel):
             return [
-                (name, _class_child(f.annotation), union_info(f))
+                (name, _class_child(f.annotation), *_union_of(f))
                 for name, f in node.model_fields.items()
             ]
         if dataclasses.is_dataclass(node):
             return [
-                (f.name, _class_child(f.type), union_info(f.type))
-                for f in dataclasses.fields(node)
+                (name, _class_child(annotation), *_union_of(annotation))
+                for name, annotation in field_types(node).items()
             ]
         return None
     if isinstance(node, BaseModel):
         return [
-            (name, getattr(node, name), union_info(f))
+            (name, getattr(node, name), *_union_of(f))
             for name, f in type(node).model_fields.items()
         ]
     if dataclasses.is_dataclass(node):
         return [
-            (f.name, getattr(node, f.name), union_info(f.type))
-            for f in dataclasses.fields(node)
+            (name, getattr(node, name), *_union_of(annotation))
+            for name, annotation in field_types(type(node)).items()
         ]
     return None
 
 
+def _union_of(field: Any) -> tuple[UnionInfo | None, bool]:
+    """A field's tagged-union info, and whether that union also accepts ``None``."""
+    info = union_info(field)
+    if info is None:
+        return None, False
+    annotation = field.annotation if isinstance(field, FieldInfo) else field
+    if get_origin(annotation) is Annotated:
+        annotation = get_args(annotation)[0]
+    return info, type(None) in get_args(annotation)
+
+
 def _class_child(annotation: Any) -> Any:
     """A nested model or dataclass class is walked; any other annotation is a leaf."""
-    if isinstance(annotation, type) and (
-        issubclass(annotation, BaseModel) or dataclasses.is_dataclass(annotation)
-    ):
-        return annotation
-    return _LEAF
+    return annotation if is_config_class(annotation) else _LEAF
 
 
 def _iter_full_paths(
@@ -249,10 +262,12 @@ def _iter_full_paths(
     if children is None:
         yield prefix[:-1], None  # strip the trailing separator left by the parent
         return
-    for name, child, info in children:
+    for name, child, info, nullable in children:
         path = f"{prefix}{name}"
         if info is not None:
             yield f"{path}.{info.tag}", info
+            if nullable:
+                yield path, None  # an optional union is cleared with ``path=null``
             child = switched.get(path, child)
             if child is None or child is _LEAF:
                 continue  # an unset optional union, or one inside a switched class

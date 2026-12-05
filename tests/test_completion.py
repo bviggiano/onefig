@@ -96,41 +96,23 @@ def test_completions_flag_short_circuits_overrides() -> None:
     assert cfg.epochs == 10  # overrides not applied
 
 
-def test_install_completion_emits_bash_script(
-    capsys: pytest.CaptureFixture[str],
+@pytest.mark.parametrize(
+    ("shell", "expected"),
+    [
+        ("bash", ["_onefig_complete_", "complete -o nospace -F"]),
+        ("zsh", ["compdef _onefig_complete_", "compadd"]),
+        ("fish", ["function __onefig_complete_", "complete -c "]),
+    ],
+)
+def test_install_completion_emits_the_shell_script(
+    shell: str, expected: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    cfg = _Cfg()
-    cfg.update_from_cli(
-        ["--onefig-install-completion", "bash"], exit_on_completion=False
+    _Cfg().update_from_cli(
+        ["--onefig-install-completion", shell], exit_on_completion=False
     )
     out = capsys.readouterr().out
-    assert "_onefig_complete_" in out
-    assert "complete -o nospace -F" in out
-    assert "--onefig-completions" in out
-
-
-def test_install_completion_emits_zsh_script(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    cfg = _Cfg()
-    cfg.update_from_cli(
-        ["--onefig-install-completion", "zsh"], exit_on_completion=False
-    )
-    out = capsys.readouterr().out
-    assert "compdef _onefig_complete_" in out
-    assert "compadd" in out
-
-
-def test_install_completion_emits_fish_script(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    cfg = _Cfg()
-    cfg.update_from_cli(
-        ["--onefig-install-completion", "fish"], exit_on_completion=False
-    )
-    out = capsys.readouterr().out
-    assert "function __onefig_complete_" in out
-    assert "complete -c " in out
+    for text in [*expected, "--onefig-completions"]:
+        assert text in out
 
 
 def test_install_completion_unknown_shell_raises() -> None:
@@ -165,42 +147,26 @@ def test_shell_completion_script_method_accepts_explicit_prog() -> None:
     assert "my-cmd" in out
 
 
-def test_python_wrapper_bash_targets_python_commands() -> None:
-    out = python_completion_script("bash")
-    assert "_onefig_python_complete" in out
-    assert "complete -o nospace -F _onefig_python_complete python python3" in out
-    # Walks the command line, calls back into the script with --onefig-completions.
-    assert "--onefig-completions" in out
-    # Falls back to file completion while the user is still typing the script.
-    assert "compgen -f" in out
-    # Greps for "onefig" in the script before invoking it, so non-onefig
-    # scripts don't have their import-time side effects fire on TAB.
-    assert "grep -qw onefig" in out
-
-
-def test_python_wrapper_zsh_greps_before_invoking() -> None:
-    out = python_completion_script("zsh")
-    assert "grep -qw onefig" in out
-
-
-def test_python_wrapper_fish_greps_before_invoking() -> None:
-    out = python_completion_script("fish")
-    assert "grep -qw onefig" in out
-
-
-def test_python_wrapper_zsh_uses_compdef() -> None:
-    out = python_completion_script("zsh")
-    assert "compdef _onefig_python_complete python python3" in out
-    assert "--onefig-completions" in out
-    assert "_files" in out  # fallback while typing the script
-
-
-def test_python_wrapper_fish_targets_python_commands() -> None:
-    out = python_completion_script("fish")
-    assert "function __onefig_python_complete" in out
-    assert "-c python" in out
-    assert "-c python3" in out
-    assert "--onefig-completions" in out
+@pytest.mark.parametrize(
+    ("shell", "expected"),
+    [
+        (
+            "bash",
+            [
+                "complete -o nospace -F _onefig_python_complete python python3",
+                "compgen -f",  # file completion while the script is still typed
+            ],
+        ),
+        ("zsh", ["compdef _onefig_python_complete python python3", "_files"]),
+        ("fish", ["function __onefig_python_complete", "-c python", "-c python3"]),
+    ],
+)
+def test_python_wrapper_targets_python(shell: str, expected: list[str]) -> None:
+    out = python_completion_script(shell)
+    # Every wrapper calls back into the script, and greps for "onefig" first so a
+    # non-onefig script's import-time side effects don't fire on TAB.
+    for text in [*expected, "--onefig-completions", "grep -qw onefig"]:
+        assert text in out
 
 
 def test_python_wrapper_unknown_shell_raises() -> None:
@@ -216,12 +182,6 @@ def test_install_python_completion_via_cli_flag(
         ["--onefig-install-python-completion", "bash"], exit_on_completion=False
     )
     out = capsys.readouterr().out
-    assert "_onefig_python_complete" in out
-
-
-def test_python_wrapper_completion_script_method() -> None:
-    cfg = _Cfg()
-    out = cfg.python_wrapper_completion_script("bash")
     assert "_onefig_python_complete" in out
 
 

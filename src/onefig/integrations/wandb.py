@@ -252,7 +252,7 @@ class SweepMetric(BaseModel):
 
 
 class EarlyTerminate(BaseModel):
-    """Early-stopping policy for a sweep (wandb currently supports Hyperband)."""
+    """Early-stopping policy for a sweep (wandb supports Hyperband)."""
 
     model_config = ConfigDict(extra="forbid")
 

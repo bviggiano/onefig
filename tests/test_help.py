@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import enum
 import inspect
-from typing import Literal, Optional
+from typing import Literal, Optional, Union
 
 import pytest
 from pydantic import Field
@@ -252,12 +252,13 @@ def test_format_help_explicit_title_overrides_config_name() -> None:
     assert "my_run" not in out.splitlines()[0]
 
 
+@pytest.mark.parametrize("flag", ["--help", "-h"])
 def test_help_flag_in_update_from_cli_exits(
-    capsys: pytest.CaptureFixture[str],
+    flag: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     cfg = _Cfg()
     with pytest.raises(SystemExit) as exc_info:
-        cfg.update_from_cli(["--help"])
+        cfg.update_from_cli([flag])
     assert exc_info.value.code == 0
     out = capsys.readouterr().out
     assert "epochs" in out
@@ -265,34 +266,14 @@ def test_help_flag_in_update_from_cli_exits(
     assert "kind : " in out
 
 
-def test_short_help_flag_in_update_from_cli_exits(
+def test_help_flag_short_circuits_overrides(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     cfg = _Cfg()
-    with pytest.raises(SystemExit) as exc_info:
-        cfg.update_from_cli(["-h"])
-    assert exc_info.value.code == 0
-    assert "epochs" in capsys.readouterr().out
-
-
-def test_help_flag_short_circuits_overrides() -> None:
-    cfg = _Cfg()
-    cfg.update_from_cli(["epochs=99", "--help"], exit_on_help=False)
-    # --help short-circuits: epochs should NOT have been updated
+    # 'nope' would normally raise; --help prints help before any override applies.
+    cfg.update_from_cli(["epochs=99", "nope=1", "--help"], exit_on_help=False)
     assert cfg.epochs == 10
-
-
-def test_help_flag_without_exit(capsys: pytest.CaptureFixture[str]) -> None:
-    cfg = _Cfg()
-    cfg.update_from_cli(["--help"], exit_on_help=False)
     assert "epochs" in capsys.readouterr().out
-
-
-def test_help_flag_does_not_consume_unknown_overrides_when_help_passed() -> None:
-    """--help short-circuits before strict-mode override validation."""
-    cfg = _Cfg()
-    # 'nope' would normally raise; --help should bypass that.
-    cfg.update_from_cli(["nope=1", "--help"], exit_on_help=False)
 
 
 # ---- tagged unions ---------------------------------------------------------
@@ -326,6 +307,26 @@ def test_union_panel_follows_the_current_variant() -> None:
     assert "(default: 'informative')" in " ".join(out.replace("│", " ").split())
     assert "rate : float = 0.1" in out
     assert "severity_slope" not in out
+
+
+class _Mean(ConfigModel):
+    name: Literal["mean"] = "mean"
+
+
+class _Max(ConfigModel):
+    name: Literal["max"] = "max"
+    k: int = 1
+
+
+class _Pooled(ConfigModel):
+    pooling: Union[_Mean, _Max] = _Max()  # noqa: UP007 (Python 3.9 reads no `|`)
+
+
+def test_a_literal_tagged_union_lists_its_tag_once() -> None:
+    out = format_help(_Pooled())
+    assert "name : Literal['mean', 'max'] = 'max'" in out
+    assert out.count("name : ") == 1
+    assert "k : int = 1" in out
 
 
 class _Base(ConfigModel):

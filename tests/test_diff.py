@@ -30,12 +30,8 @@ class HasRequired(ConfigModel):
 # ---- MISSING sentinel ------------------------------------------------------
 
 
-def test_missing_is_singleton() -> None:
+def test_missing_is_a_falsy_singleton_with_a_distinctive_repr() -> None:
     assert MISSING is _MissingType()
-    assert MISSING is MISSING
-
-
-def test_missing_is_falsy_with_distinctive_repr() -> None:
     assert bool(MISSING) is False
     assert "MISSING" in repr(MISSING)
 
@@ -49,16 +45,6 @@ def test_compute_diff_empty_when_equal() -> None:
 
 def test_compute_diff_returns_old_new_tuples() -> None:
     assert compute_diff({"a": 1}, {"a": 2}) == {"a": (1, 2)}
-
-
-def test_compute_diff_uses_missing_sentinel_for_added() -> None:
-    out = compute_diff({"a": 1}, {"a": 1, "b": 2})
-    assert out == {"b": (MISSING, 2)}
-
-
-def test_compute_diff_uses_missing_sentinel_for_removed() -> None:
-    out = compute_diff({"a": 1, "b": 2}, {"a": 1})
-    assert out == {"b": (2, MISSING)}
 
 
 def test_compute_diff_ordered_a_first_then_b_only() -> None:

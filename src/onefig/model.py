@@ -896,7 +896,6 @@ class ConfigModel(BaseModel):
         cls = type(self)
         if (
             name in cls.model_fields
-            or name in cls.__private_attributes__
             or name.startswith("__")
             # A class-level descriptor (e.g. a property setter): defer to normal Python.
             or hasattr(cls, name)

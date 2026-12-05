@@ -48,8 +48,9 @@ def format_help(model: BaseModel, title: str | None = None) -> str:
     width = _resolve_width()
     text_width = width - 4  # exclude '│ ' on the left and ' │' on the right
 
-    groups = _collect_groups(model)
-    leaf_unique = _leaf_uniqueness(model)
+    groups: list[tuple[str, list[FieldEntry]]] = []
+    _walk(model, prefix="", groups=groups)
+    leaf_unique = {key: len(paths) == 1 for key, paths in resolve_keys(model).items()}
 
     panels: list[str] = []
 
@@ -82,27 +83,24 @@ def _resolve_width() -> int:
     return max(_MIN_WIDTH, min(term, _MAX_WIDTH))
 
 
-def _collect_groups(model: BaseModel) -> list[tuple[str, list[FieldEntry]]]:
-    """Walk the model and return (panel_title, [field entries]) in declaration order.
-
-    The first group has an empty title and contains the top-level scalar
-    fields; subsequent groups are nested ``ConfigModel`` sub-trees keyed by
-    their dotted path.
-    """
-    groups: list[tuple[str, list[FieldEntry]]] = []
-    _walk(model, prefix="", groups=groups)
-    return groups
-
-
 def _walk(
     model: BaseModel,
     prefix: str,
     groups: list[tuple[str, list[FieldEntry]]],
     lead: Sequence[FieldEntry] = (),
 ) -> None:
+    """Append ``(panel_title, field entries)`` for ``model`` and each nested model.
+
+    The first group has an empty title and holds the top-level scalar fields; each
+    nested model follows as its own group, titled by its dotted path. ``lead`` is a
+    tagged union's synthesized tag entry, which replaces a variant's own tag field.
+    """
     local: list[FieldEntry] = list(lead)
+    lead_names = {entry[0] for entry in lead}
     nested: list[tuple[str, BaseModel, list[FieldEntry]]] = []
     for name, info in type(model).model_fields.items():
+        if name in lead_names:
+            continue
         full = f"{prefix}{name}"
         value = getattr(model, name)
         if isinstance(value, BaseModel):
@@ -129,18 +127,12 @@ def _tag_entry(
     return (union.tag, f"{full}.{union.tag}", tag_info, union.tag_of(value))
 
 
-def _leaf_uniqueness(model: BaseModel) -> dict[str, bool]:
-    """Map every leaf name to whether it resolves uniquely as a CLI shortcut."""
-    candidates = resolve_keys(model)
-    return {key: len(paths) == 1 for key, paths in candidates.items()}
-
-
 def _render_field_lines(
     fields: Sequence[FieldEntry],
     leaf_unique: dict[str, bool],
     text_width: int,
 ) -> list[str]:
-    body_width = max(20, text_width - len(_INDENT))
+    body_width = text_width - len(_INDENT)
     out: list[str] = []
     for idx, (name, full, info, current) in enumerate(fields):
         if idx > 0:
@@ -182,7 +174,7 @@ def _render_entry(
     and differs from ``current``, it follows on its own hang-indented line
     after the description as ``(default: X)``.
     """
-    cont_width = max(20, body_width - len(_HANG))
+    cont_width = body_width - len(_HANG)
 
     head = f"{label} : {type_str} = {current_str}"
     if len(head) <= body_width:
@@ -259,8 +251,6 @@ def _pad(content: str, width: int) -> str:
 def _truncate(line: str, width: int) -> str:
     if len(line) <= width:
         return line
-    if width <= 1:
-        return line[:width]
     return line[: width - 1] + "…"
 
 

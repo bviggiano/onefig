@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 from argparse import Namespace
 from dataclasses import dataclass
+from typing import Literal, Optional, Union
 
 import pytest
 from pydantic import model_validator
@@ -373,3 +374,53 @@ def test_switch_on_a_frozen_config_raises_frozen_error() -> None:
     cfg = _Trainer().freeze()
     with pytest.raises(FrozenConfigError):
         cfg.update_from_args({"optimizer.name": "rmsprop"})
+
+
+# ---- Literal-tagged unions: Pydantic's discriminated form, no onefig import ----
+# This module's postponed annotations leave these dataclass fields as strings,
+# which onefig resolves.
+
+
+@dataclass
+class _Ratio:
+    ratio: float
+    name: Literal["ratio"] = "ratio"
+
+
+@dataclass
+class _Steps:
+    steps: int
+    name: Literal["steps"] = "steps"
+
+
+@dataclass
+class _Cosine:
+    # Optional/Union, not ``|``: Python 3.9 cannot evaluate ``X | Y`` from text
+    warmup: Optional[Union[_Ratio, _Steps]] = None  # noqa: UP007, UP045
+
+
+class _Run(ConfigModel):
+    scheduler: _Cosine = _Cosine()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["scheduler.warmup.name=steps", "scheduler.warmup.steps=50"],
+        ["warmup.steps=50", "warmup.name=steps"],  # suffix keys, either order
+    ],
+)
+def test_switch_a_literal_tagged_union(args: list[str]) -> None:
+    cfg = _Run(scheduler=_Cosine(warmup=_Ratio(0.1)))
+    cfg.update_from_cli(args)
+    assert cfg.scheduler.warmup == _Steps(50)
+
+
+def test_set_and_clear_an_optional_literal_tagged_union() -> None:
+    cfg = _Run()
+    cfg.update_from_cli(["warmup.name=ratio", "warmup.ratio=0.2"])
+    assert cfg.scheduler.warmup == _Ratio(0.2)
+    cfg.update_from_cli(["warmup.ratio=0.3"])  # a field of the current variant
+    assert cfg.scheduler.warmup == _Ratio(0.3)
+    cfg.update_from_cli(["scheduler.warmup=null"])
+    assert cfg.scheduler.warmup is None
