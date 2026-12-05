@@ -122,7 +122,10 @@ def _tag_entry(
     tag_info = FieldInfo(
         annotation=Literal[tuple(union.variants)],  # type: ignore[arg-type]
         default=default,
-        description=f"Selects the variant; switch with {full}.{union.tag}=<tag>.",
+        description=(
+            f"Selects the variant; switch with {full}.{union.tag}=<tag>, or set "
+            "a field only one variant has."
+        ),
     )
     return (union.tag, f"{full}.{union.tag}", tag_info, union.tag_of(value))
 

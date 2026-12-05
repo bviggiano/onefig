@@ -6,7 +6,7 @@ from typing import TypeVar
 
 from pydantic import BaseModel
 
-from onefig._overrides import resolve_keys
+from onefig._overrides import implied_keys, resolve_keys
 
 _SPECIAL_FLAGS = ("--show", "--help", "-h")
 _T = TypeVar("_T")
@@ -18,7 +18,9 @@ def completion_candidates(model: BaseModel) -> list[str]:
     Each scalar field contributes its full dotted path suffixed with ``=``
     (e.g. ``"optimizer.lr="``), plus every suffix subpath that resolves
     uniquely, including the bare leaf (``"lr="``). Ambiguous shortcuts are
-    omitted so users aren't shown one the override engine would refuse.
+    omitted so users aren't shown one the override engine would refuse. A key
+    that switches a tagged union by naming a field of one variant only (e.g.
+    ``"optimizer.momentum="``) is offered too.
 
     Special flags (``--show``, ``--help``, ``-h``) round out the list.
 
@@ -30,6 +32,7 @@ def completion_candidates(model: BaseModel) -> list[str]:
     """
     # Ambiguous keys are skipped; their full-path forms are always unique.
     out = [f"{key}=" for key, paths in resolve_keys(model).items() if len(paths) == 1]
+    out.extend(f"{key}=" for key in implied_keys(model))
     out.extend(_SPECIAL_FLAGS)
     return out
 

@@ -27,7 +27,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 from typing_extensions import Self
 
 from onefig._errors import ConfigError
-from onefig._overrides import apply_overrides, resolve_keys
+from onefig._overrides import apply_overrides, implied_keys, resolve_keys
 from onefig.model import ConfigModel
 
 # Distributions that draw from a numeric [min, max] range.
@@ -379,6 +379,7 @@ class WandbSweepConfig(ConfigModel):
         sweep is fully compatible.
         """
         valid_paths = {path for paths in resolve_keys(base).values() for path in paths}
+        valid_paths.update(implied_keys(base).values())  # each implies its variant
         problems: list[str] = []
         for path, param in self._leaf_parameters():
             if path not in valid_paths:

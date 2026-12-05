@@ -19,20 +19,23 @@ tag switching on the CLI.
 from __future__ import annotations
 
 import dataclasses
-import functools
 import re
+import sys
+import typing
+import weakref
 from collections.abc import Mapping
 from typing import (
     Annotated,
     Any,
     Callable,
-    Literal,
+    ForwardRef,
     Union,
     get_args,
     get_origin,
     get_type_hints,
 )
 
+import typing_extensions
 from pydantic import BaseModel, BeforeValidator, Discriminator, Tag, WrapSerializer
 from pydantic.fields import FieldInfo
 
@@ -46,6 +49,8 @@ except ImportError:  # pragma: no cover
 # letter follows it (``UKB|Fields``).
 _WORD_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _CONFIG_SUFFIX = "Config"
+# Before Python 3.10.1, ``typing_extensions.Literal`` is a distinct object.
+_LITERALS = {typing.Literal, typing_extensions.Literal}
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -227,7 +232,7 @@ def union_info(annotation: Any) -> UnionInfo | None:
         for meta in annotation.__metadata__:
             if isinstance(meta, UnionInfo):
                 return meta
-        return None
+        return union_info(get_args(annotation)[0])
     if origin is Union or (UnionType is not None and origin is UnionType):
         members = [arg for arg in get_args(annotation) if arg is not type(None)]
         for arg in members:
@@ -256,7 +261,7 @@ def _literal_union(members: list[Any]) -> UnionInfo | None:
             annotation = field_types(cls).get("name")
         else:
             return None
-        values = get_args(annotation) if get_origin(annotation) is Literal else ()
+        values = get_args(annotation) if get_origin(annotation) in _LITERALS else ()
         if len(values) != 1 or not isinstance(values[0], str) or values[0] in variants:
             return None
         variants[values[0]] = cls
@@ -270,23 +275,55 @@ def is_config_class(annotation: Any) -> bool:
     )
 
 
+_FIELD_TYPES: weakref.WeakKeyDictionary[type, dict[str, Any]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
 def field_types(cls: Any) -> dict[str, Any]:
     """A dataclass's field annotations, with postponed (string) annotations resolved.
 
     Under ``from __future__ import annotations`` a dataclass field's ``type`` is the
-    annotation's source text. An annotation that cannot be resolved stays as written.
+    annotation's source text. Each field resolves on its own, so one that cannot (a
+    name that is not defined yet, say) stays as written without affecting the rest.
+    The result is cached once every field has resolved.
     """
-    return _field_types(cls)
+    cached = _FIELD_TYPES.get(cls)
+    if cached is not None:
+        return cached
+    types: dict[str, Any] = {}
+    complete = True
+    for f in dataclasses.fields(cls):
+        try:
+            types[f.name] = _resolve(cls, f.name, f.type)
+        except Exception:  # an unresolvable name
+            types[f.name] = f.type
+            complete = False
+    if complete:
+        _FIELD_TYPES[cls] = types
+    return types
 
 
-@functools.cache
-def _field_types(cls: type) -> dict[str, Any]:
-    """Cached :func:`field_types`, resolved once per dataclass."""
+def _resolve(cls: type, name: str, annotation: Any) -> Any:
+    """Evaluate a field's annotation in the namespace of the class declaring it."""
+    if not isinstance(annotation, str):
+        return annotation
+    owner = next(
+        (base for base in cls.__mro__ if name in vars(base).get("__annotations__", {})),
+        cls,
+    )
+    globalns = vars(sys.modules[owner.__module__])
+    localns = dict(vars(owner))
+    holder = type("_Holder", (), {"__annotations__": {name: annotation}})
     try:
-        hints = get_type_hints(cls, include_extras=True)
-    except Exception:  # an unresolvable name, or ``X | Y`` text before Python 3.10
-        hints = {}
-    return {f.name: hints.get(f.name, f.type) for f in dataclasses.fields(cls)}
+        return get_type_hints(holder, globalns, localns, include_extras=True)[name]
+    except TypeError:
+        if sys.version_info >= (3, 10):
+            raise
+        # Python 3.9 cannot evaluate ``X | Y`` text; Pydantic resolves it this way too.
+        from eval_type_backport import eval_type_backport
+
+        return eval_type_backport(ForwardRef(annotation), globalns, localns)
 
 
 def _variant_tag(cls: Any, tag: str) -> str:

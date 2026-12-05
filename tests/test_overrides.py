@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import argparse
+import sys
+import types
 from argparse import Namespace
 from dataclasses import dataclass
-from typing import Literal, Optional, Union
+from typing import Annotated, Literal, Optional, Union
 
 import pytest
-from pydantic import model_validator
+import typing_extensions
+from pydantic import Field, model_validator
 
 from onefig import ConfigError, ConfigModel, tagged_union
+from onefig._completion import completion_candidates
+from onefig._union import field_types
 from onefig.model import FrozenConfigError
 
 
@@ -320,6 +325,7 @@ def test_switch_variant_with_a_field_in_either_order() -> None:
     for args in (
         ["optimizer.name=sgd", "momentum=0.5"],
         ["momentum=0.5", "optimizer.name=sgd"],
+        ["optimizer.momentum=0.5"],  # a field only SGD has implies it
     ):
         cfg = _Trainer()
         cfg.update_from_cli(args)
@@ -394,9 +400,23 @@ class _Steps:
 
 
 @dataclass
+class _Hold:
+    steps: int
+    until: int = 0
+    # Before Python 3.10.1 this is a different object from ``typing.Literal``.
+    name: typing_extensions.Literal["hold"] = "hold"
+
+
+@dataclass
 class _Cosine:
     # Optional/Union, not ``|``: Python 3.9 cannot evaluate ``X | Y`` from text
     warmup: Optional[Union[_Ratio, _Steps]] = None  # noqa: UP007, UP045
+    # Pydantic's explicit form; both variants have ``steps``.
+    pause: Optional[  # noqa: UP045
+        Annotated[Union[_Steps, _Hold], Field(discriminator="name")]  # noqa: UP007
+    ] = None
+    # Resolved through eval_type_backport on Python 3.9, as Pydantic does.
+    note: str | None = None
 
 
 class _Run(ConfigModel):
@@ -424,3 +444,81 @@ def test_set_and_clear_an_optional_literal_tagged_union() -> None:
     assert cfg.scheduler.warmup == _Ratio(0.3)
     cfg.update_from_cli(["scheduler.warmup=null"])
     assert cfg.scheduler.warmup is None
+
+
+@pytest.mark.parametrize(
+    ("start", "args"),
+    [
+        (_Ratio(0.1), ["warmup.steps=50"]),
+        (_Ratio(0.1), ["scheduler.warmup.steps=50"]),
+        (None, ["warmup.steps=50"]),
+    ],
+)
+def test_a_field_of_one_variant_implies_it(
+    start: _Ratio | None, args: list[str]
+) -> None:
+    cfg = _Run(scheduler=_Cosine(warmup=start))
+    cfg.update_from_cli(args)
+    assert cfg.scheduler.warmup == _Steps(50)
+
+
+def test_a_field_of_several_variants_is_settled_by_the_others() -> None:
+    cfg = _Run()
+    with pytest.raises(ValueError, match="more than one variant.*'hold', 'steps'"):
+        cfg.update_from_cli(["pause.steps=3"])
+    with pytest.raises(ValueError, match="no variant has both"):
+        cfg.update_from_cli(["warmup.steps=3", "warmup.ratio=0.3"])
+    cfg.update_from_cli(["pause.steps=3", "pause.until=4"])  # only Hold has both
+    assert cfg.scheduler.pause == _Hold(3, 4)
+    cfg.update_from_cli(["pause.name=steps", "pause.steps=5"])
+    assert cfg.scheduler.pause == _Steps(5)
+    cfg.update_from_cli(["scheduler.pause=null"])
+    assert cfg.scheduler.pause is None
+
+
+@pytest.mark.parametrize(
+    ("args", "match"),
+    [
+        (["steps=5"], "'steps' not found"),  # implying needs the union's segment
+        (["warmup.steps=5", "warmup.ratio=0.3"], "cannot be set together"),
+        (["warmup.ratio=0.3", "warmup.steps=5"], "cannot be set together"),
+        (["ratio=0.3", "warmup.steps=5"], "cannot be set together"),
+        (["warmup.name=ratio", "warmup.steps=5"], "but scheduler.warmup.name="),
+        (["warmup.name=steps", "warmup.ratio=0.3"], "but scheduler.warmup.name="),
+        (["scheduler.warmup=null", "warmup.ratio=0.3"], "in the same command"),
+        (["warmup.ratio=0.3", "scheduler.warmup=null"], "in the same command"),
+        (["scheduler.warmup=null", "warmup.steps=5"], "in the same command"),
+    ],
+)
+def test_an_unclear_variant_is_refused(args: list[str], match: str) -> None:
+    cfg = _Run(scheduler=_Cosine(warmup=_Ratio(0.1)))
+    with pytest.raises(ValueError, match=match):
+        cfg.update_from_cli(args)
+    assert cfg.scheduler.warmup == _Ratio(0.1)
+
+
+def test_completion_offers_the_keys_that_imply_a_variant() -> None:
+    offered = completion_candidates(_Run(scheduler=_Cosine(warmup=_Ratio(0.1))))
+    assert {"warmup.steps=", "scheduler.warmup.steps=", "pause.until="} <= set(offered)
+    assert "steps=" not in offered and "pause.steps=" not in offered
+
+
+def test_field_types_resolve_a_name_defined_later(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = types.ModuleType("_later_names")
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    source = """
+from __future__ import annotations
+from dataclasses import dataclass
+
+@dataclass
+class Early:
+    later: Later
+    count: int = 0
+"""
+    exec(source, vars(module))
+    early = vars(module)["Early"]
+    assert field_types(early) == {"later": "Later", "count": int}
+    exec("class Later: ...", vars(module))
+    assert field_types(early) == {"later": vars(module)["Later"], "count": int}
