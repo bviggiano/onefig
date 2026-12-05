@@ -135,6 +135,8 @@ def _field_infos(node: Any) -> list[tuple[str, FieldInfo]]:
     docs = field_docs(type(node))
     infos: list[tuple[str, FieldInfo]] = []
     for f in dataclasses.fields(node):
+        if not f.init:  # set by the dataclass itself, so not a setting
+            continue
         default: dict[str, Any] = {}
         if f.default is not dataclasses.MISSING:
             default["default"] = f.default
@@ -160,8 +162,11 @@ def _tag_entry(
     ``<field>.<tag>`` for an unset union listed in its parent's.
     """
     tags: Any = Literal[tuple(union.variants)]  # type: ignore[valid-type]
+    takes_data = getattr(info, "default_factory_takes_validated_data", False)
     default = (
-        None if info.is_required() else info.get_default(call_default_factory=True)
+        None
+        if info.is_required() or takes_data  # a default built from the other fields
+        else info.get_default(call_default_factory=True)
     )
     description = (
         f"Selects the variant; switch with {full}.{union.tag}=<tag>, or set a field "

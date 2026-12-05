@@ -74,13 +74,15 @@ def apply_overrides(
     data = model.model_dump()
     switched: dict[str, type] = {}
     named: dict[str, Any] = {}
-    for path in sorted(switches, key=lambda p: p.count(".")):
+    tags: dict[str, tuple[UnionInfo, Any]] = {}  # node path -> (union, new tag)
+    for path in switches:
         node_path, tag = path.rsplit(".", 1)
         new_tag = named[node_path] = switches[path]
+        tags[node_path] = (unions[path], new_tag)
         if _current_tag(data, node_path, tag) != new_tag:
-            _assign_in_mapping(data, node_path.split("."), {tag: new_tag})
             variant = unions[path].variants.get(new_tag)
             if variant is None:  # unknown tag: report it as the validation error
+                _assign_in_mapping(data, node_path.split("."), {tag: new_tag})
                 type(model).model_validate(data)
             else:
                 switched[node_path] = variant
@@ -89,14 +91,20 @@ def apply_overrides(
     if implied:
         _check_unfrozen(model)
     for node_path, (info, tag) in implied.items():
-        _assign_in_mapping(data, node_path.split("."), {info.tag: tag})
+        tags[node_path] = (info, tag)
         switched[node_path] = info.variants[tag]
+    # Outer nodes first: resetting a node discards the tags already set inside it,
+    # so a tag inside a switched node is set again, even one it already had.
+    for node_path in sorted(tags, key=lambda p: p.count(".")):
+        info, new_tag = tags[node_path]
+        if any(node_path.startswith(f"{outer}.") for outer in switched):
+            switched[node_path] = info.variants[new_tag]
+        if node_path in switched:
+            _assign_in_mapping(data, node_path.split("."), {info.tag: new_tag})
 
-    resolved = _resolve_override_paths(
-        resolve_keys(model, switched=switched) if switched else candidates,
-        rest,
-        strict=strict,
-    )
+    live = resolve_keys(model, switched=switched) if switched else candidates
+    _check_not_rerouted(rest, candidates, live)
+    resolved = _resolve_override_paths(live, rest, strict=strict)
     _check_cleared(resolved, [*switches, *switched])
     if not resolved and not switches:
         return
@@ -196,6 +204,12 @@ def _implied_variants(
 
     for key in unresolved:
         if not any(node in picks for node, _, _ in owners[key]):
+            paths = sorted({f"{node}.{rel}" for node, rel, _ in owners[key]})
+            if len(paths) > 1:
+                raise ValueError(
+                    f"Ambiguous override key {key!r}: matches {', '.join(paths)}. "
+                    "Use the full dotted path instead."
+                )
             variants = ", ".join(sorted({repr(tag) for _, _, tag in owners[key]}))
             node = owners[key][0][0]
             raise ValueError(
@@ -217,13 +231,28 @@ def _implied_variants(
     return {node: (nodes[node][0], tag) for node, (tag, _) in picks.items()}
 
 
+def _check_not_rerouted(
+    keys: Mapping[str, Any],
+    before: dict[str, list[str]],
+    after: dict[str, list[str]],
+) -> None:
+    """Refuse a key that a variant switch moves from one field to another."""
+    for key in keys:
+        old, new = before.get(key), after.get(key)
+        if old and new and len(old) == 1 and len(new) == 1 and old != new:
+            raise ValueError(
+                f"Override key {key!r} names {old[0]!r}, but {new[0]!r} once the "
+                "variants switch. Use the full dotted path instead."
+            )
+
+
 def _variant_fields(
     model: BaseModel, switched: Mapping[str, type]
 ) -> dict[str, tuple[UnionInfo, dict[str, set[str]]]]:
     """Map every tagged-union node to its info and each variant's field paths."""
     out: dict[str, tuple[UnionInfo, dict[str, set[str]]]] = {}
     for tag_path, info in _iter_full_paths(model, "", switched):
-        if info is None:
+        if not isinstance(info, UnionInfo):
             continue
         out[tag_path.rsplit(".", 1)[0]] = (
             info,
@@ -349,7 +378,8 @@ def resolve_keys(
     (its trailing segments, e.g. ``c`` and ``b.c`` for ``a.b.c``) also maps to
     it, unless the suffix is itself a full path -- then that shorter/base path
     takes precedence. A suffix shared by more than one full path is ambiguous
-    (``len > 1``) and fails at apply time.
+    (``len > 1``) and fails at apply time. An optional tagged union's own path,
+    which clears it, is accepted only in full and only when no other key has it.
 
     Args:
         model: Pydantic model whose fields define the path namespace.
@@ -361,10 +391,11 @@ def resolve_keys(
         Mapping from override key to a list of candidate dotted paths
         (``len == 1`` means unambiguous).
     """
+    walked = list(_iter_full_paths(model, "", switched or {}))
     # A union whose tag is a Literal field yields its tag path twice: once as the
     # tag, once as that field
     full_paths = list(
-        dict.fromkeys(path for path, _ in _iter_full_paths(model, "", switched or {}))
+        dict.fromkeys(path for path, info in walked if info is not _CLEAR)
     )
     full_set = set(full_paths)
 
@@ -376,15 +407,29 @@ def resolve_keys(
             if suffix in full_set:
                 continue  # a shorter/base path owns this key; it wins
             out.setdefault(suffix, []).append(path)
+    for path, info in walked:
+        if info is _CLEAR:
+            out.setdefault(path, [path])  # only the exact path, and only if free
     return out
 
 
 def _tag_paths(model: BaseModel) -> dict[str, UnionInfo]:
     """Map the tag path of every tagged-union field (``optimizer.name``) to its info."""
-    return {path: info for path, info in _iter_full_paths(model, "", {}) if info}
+    return {
+        path: info
+        for path, info in _iter_full_paths(model, "", {})
+        if isinstance(info, UnionInfo)
+    }
 
 
 _LEAF = object()
+
+
+class _Clear:
+    """Marks an optional tagged union's own path, which ``path=null`` clears."""
+
+
+_CLEAR = _Clear()
 
 
 def _children(node: Any) -> list[tuple[str, Any, UnionInfo | None, bool]] | None:
@@ -438,12 +483,13 @@ def _class_child(annotation: Any) -> Any:
 
 def _iter_full_paths(
     node: Any, prefix: str, switched: Mapping[str, type]
-) -> Iterator[tuple[str, UnionInfo | None]]:
+) -> Iterator[tuple[str, UnionInfo | _Clear | None]]:
     """Yield ``(path, info)`` for every leaf and every tagged-union tag path.
 
     Values are read from the live instance, so a tagged union contributes the
     fields of its current variant (or of the variant in ``switched``), plus its
-    tag path, whose ``info`` is the union's :class:`UnionInfo`.
+    tag path, whose ``info`` is the union's :class:`UnionInfo`. An optional union
+    also yields its own path, with ``_CLEAR``.
     """
     children = _children(node)
     if children is None:
@@ -454,7 +500,7 @@ def _iter_full_paths(
         if info is not None:
             yield f"{path}.{info.tag}", info
             if nullable:
-                yield path, None  # an optional union is cleared with ``path=null``
+                yield path, _CLEAR  # an optional union is cleared with ``path=null``
             child = switched.get(path, child)
             if child is None or child is _LEAF:
                 continue  # an unset optional union, or one inside a switched class

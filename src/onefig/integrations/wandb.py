@@ -395,6 +395,20 @@ class WandbSweepConfig(ConfigModel):
                     problems.append(
                         f"{path} {role}={value!r} is rejected: {_reason(exc)}"
                     )
+        if not problems:
+            # The parameters together: keys that imply conflicting tagged-union
+            # variants fail whatever their values, so one trial finds them.
+            trial = base.model_copy(deep=True)
+            first = {
+                path: next(iter(param.candidate_values()))[0]
+                for path, param in self._leaf_parameters()
+            }
+            try:
+                apply_overrides(trial, first)
+            except ValidationError:
+                pass  # this pairing of values may be invalid; others need not be
+            except ValueError as exc:
+                problems.append(f"the parameters conflict: {_reason(exc)}")
         if logged_metrics is not None and self.metric is not None:
             names = set(logged_metrics)
             if self.metric.name not in names:

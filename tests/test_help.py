@@ -7,6 +7,7 @@ from typing import Literal, Optional, Union
 
 import pytest
 from pydantic import Field
+from pydantic.fields import FieldInfo
 
 from onefig import ConfigModel, field_docs, tagged_union
 from onefig._help import format_help
@@ -364,6 +365,33 @@ def test_dataclasses_and_their_unions_get_panels() -> None:
     unset = format_help(_Scheduled())  # listed by its tag in the parent's panel
     assert "╭─ scheduler " in unset and "╭─ scheduler.warmup" not in unset
     assert "warmup.name : Literal['ratio', 'steps'] | None = None" in unset
+
+
+@dataclasses.dataclass
+class _Derived:
+    size: int = 3
+    double: int = dataclasses.field(init=False)
+
+    def __post_init__(self) -> None:
+        self.double = 2 * self.size
+
+
+class _Sized(ConfigModel):
+    n: int = 3
+    derived: _Derived = _Derived()
+    warmup: Union[_Ratio, _Steps] = Field(  # noqa: UP007
+        default_factory=lambda data: _Steps(steps=data["n"])
+    )
+
+
+@pytest.mark.skipif(
+    not hasattr(FieldInfo, "default_factory_takes_validated_data"),
+    reason="default factories take validated data from pydantic 2.10",
+)
+def test_help_shows_a_union_whose_default_needs_the_other_fields() -> None:
+    out = format_help(_Sized())
+    assert "steps : int = 3" in out
+    assert "double" not in out  # an init=False field cannot be overridden
 
 
 class _Base(ConfigModel):

@@ -281,7 +281,7 @@ _FIELD_TYPES: weakref.WeakKeyDictionary[type, dict[str, Any]] = (
 
 
 def field_types(cls: Any) -> dict[str, Any]:
-    """A dataclass's field annotations, with postponed (string) annotations resolved.
+    """A dataclass's ``__init__`` field annotations, postponed (string) ones resolved.
 
     Under ``from __future__ import annotations`` a dataclass field's ``type`` is the
     annotation's source text. Each field resolves on its own, so one that cannot (a
@@ -294,6 +294,8 @@ def field_types(cls: Any) -> dict[str, Any]:
     types: dict[str, Any] = {}
     complete = True
     for f in dataclasses.fields(cls):
+        if not f.init:  # set by the dataclass itself, so never configured
+            continue
         try:
             types[f.name] = _resolve(cls, f.name, f.type)
         except Exception:  # an unresolvable name

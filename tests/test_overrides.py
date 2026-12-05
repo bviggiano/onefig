@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import sys
 import types
 from argparse import Namespace
@@ -522,3 +523,87 @@ class Early:
     assert field_types(early) == {"later": "Later", "count": int}
     exec("class Later: ...", vars(module))
     assert field_types(early) == {"later": vars(module)["Later"], "count": int}
+
+
+# ---- implied variants next to other paths -----------------------------------
+
+
+@dataclass
+class _X:
+    xv: int = 0
+    name: Literal["x"] = "x"
+
+
+@dataclass
+class _Y:
+    yv: int = 0
+    name: Literal["y"] = "y"
+
+
+@dataclass
+class _A:
+    inner: Union[_X, _Y] = dataclasses.field(default_factory=_X)  # noqa: UP007
+    name: Literal["a"] = "a"
+
+
+@dataclass
+class _B:
+    inner: Union[_X, _Y] = dataclasses.field(default_factory=_X)  # noqa: UP007
+    b_only: int = 0
+    name: Literal["b"] = "b"
+
+
+@dataclass
+class _Count:
+    warmup: Optional[int] = None  # noqa: UP045
+    steps: int = 0
+
+
+@dataclass
+class _Tally:
+    pause: _Count = dataclasses.field(default_factory=_Count)
+
+
+class _Nested(ConfigModel):
+    outer: Union[_A, _B] = _A()  # noqa: UP007
+    pause: Union[_Ratio, _Hold] = _Ratio(0.1)  # noqa: UP007
+    warmup: Optional[Union[_Ratio, _Steps]] = _Ratio(0.1)  # noqa: UP007, UP045
+    tally: _Tally = _Tally()
+    first: _Cosine = _Cosine()
+    second: _Cosine = _Cosine()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["outer.b_only=2", "outer.inner.name=y"],
+        ["outer.inner.name=y", "outer.b_only=2"],
+    ],
+)
+def test_an_implied_variant_keeps_a_tag_given_inside_it(args: list[str]) -> None:
+    cfg = _Nested()
+    cfg.update_from_cli(args)
+    assert cfg.outer == _B(inner=_Y(), b_only=2)
+
+
+def test_a_clearable_union_does_not_take_over_other_keys() -> None:
+    cfg = _Nested()
+    cfg.update_from_cli(["warmup=7"])  # the suffix of tally.pause.warmup
+    assert cfg.tally.pause.warmup == 7 and cfg.warmup == _Ratio(0.1)
+    cfg.update_from_cli(["warmup=null"])
+    assert cfg.tally.pause.warmup is None and cfg.warmup == _Ratio(0.1)
+
+
+@pytest.mark.parametrize(
+    ("args", "match"),
+    [
+        # pause.steps is tally.pause.steps until pause.until switches ``pause``
+        (["pause.until=4", "pause.steps=2"], "Use the full dotted path"),
+        # a field of the same variant under several unions
+        (["warmup.steps=5"], "Ambiguous override key 'warmup.steps'"),
+    ],
+)
+def test_an_implied_variant_never_reroutes_a_key(args: list[str], match: str) -> None:
+    cfg = _Nested()
+    with pytest.raises(ValueError, match=match):
+        cfg.update_from_cli(args)
