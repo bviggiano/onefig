@@ -36,8 +36,9 @@ def apply_overrides(
     only one variant (``optimizer.momentum=0.5``, but not a bare ``momentum``)
     switches to that variant, as if its tag had been given. A key the current
     variant already has never switches. Every other key into the union must then
-    be a field of that variant too, and no other union inside or around it may be
-    switched in the same command; otherwise the tag has to be given explicitly.
+    be a field of that variant too, and no union inside it may be set in the same
+    command; otherwise the tag has to be given explicitly. A union around it may
+    be, when its own tag is given (``scheduler.name=linear warmup.steps=100``).
 
     An optional union is cleared with ``path=null``, its full path only, which
     accepts no other value and cannot be combined with keys inside it.
@@ -168,7 +169,7 @@ def _implied_variants(
     Raises:
         ValueError: If keys imply different variants of one node, a key implies a
             variant other than the one named, a key has no single variant, or
-            another union inside or around the implied one is also switched.
+            another union inside the implied one is also set.
     """
     nodes = _variant_fields(model, switched)
     owners = _owners(nodes)
@@ -210,10 +211,13 @@ def _implied_variants(
                 f"{node!r} ({variants}). Set {node}.{nodes[node][0].tag}=<tag> "
                 "explicitly."
             )
+    # Outermost first, so an error names the variant the user has to give. A union
+    # around this one may be named explicitly; none inside it may be set.
     busy = {*named, *switched, *picks}
-    for node, (tag, picker) in picks.items():
+    for node in sorted(picks, key=lambda n: n.count(".")):
+        tag, picker = picks[node]
         tag_field = nodes[node][0].tag
-        other = next((b for b in busy if b != node and _nested(b, node)), None)
+        other = next((b for b in busy if b.startswith(f"{node}.")), None)
         if other is None:  # a key set inside a union nested in this one
             other = next(
                 (
@@ -228,8 +232,8 @@ def _implied_variants(
         if other is not None:
             raise ValueError(
                 f"Override key {picker!r} implies the {tag!r} variant of {node!r}, "
-                f"but the union {other!r} inside or around it is set in the same "
-                f"command. Set {node}.{tag_field}=<tag> explicitly."
+                f"but the union {other!r} inside it is set in the same command. "
+                f"Set {node}.{tag_field}=<tag> explicitly."
             )
     for node, (tag, picker) in picks.items():
         for key in keys:
@@ -243,11 +247,6 @@ def _implied_variants(
                     f"Set {node}.{nodes[node][0].tag}=<tag> explicitly."
                 )
     return {node: (nodes[node][0], tag) for node, (tag, _) in picks.items()}
-
-
-def _nested(a: str, b: str) -> bool:
-    """Whether one of two node paths lies inside the other."""
-    return a.startswith(f"{b}.") or b.startswith(f"{a}.")
 
 
 def _check_not_rerouted(

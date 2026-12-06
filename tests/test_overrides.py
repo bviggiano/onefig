@@ -594,6 +594,10 @@ class _Pair(ConfigModel):
         (["pause.name=hold", "pause.steps=2"], ("pause", _Hold(2))),
         # a full path beats the suffixes of the other unions' paths
         (["warmup.steps=5"], ("warmup", _Steps(5))),
+        # an inner variant implied inside an outer one named explicitly
+        (["outer.name=b", "outer.inner.zv=3"], ("outer", _B(inner=_Z(3)))),
+        (["outer.inner.zv=3", "outer.name=b"], ("outer", _B(inner=_Z(3)))),
+        (["outer.name=a", "outer.inner.yv=2"], ("outer", _A(inner=_Y(2)))),
     ],
 )
 def test_switches_resolve_outermost_first(
@@ -618,11 +622,10 @@ def test_a_clearable_union_does_not_take_over_other_keys() -> None:
     [
         # pause.steps is tally.pause.steps until pause.until switches ``pause``
         (["pause.until=4", "pause.steps=2"], "Use the full dotted path"),
-        # a variant implied around, or inside, another union being switched
+        # an outer variant implied around another union being set
         (["outer.b_only=2", "outer.inner.name=z"], "Set outer.name=<tag> explicitly"),
         (["outer.inner.name=y", "outer.b_only=2"], "Set outer.name=<tag> explicitly"),
         (["outer.b_only=2", "outer.inner.xv=5"], "Set outer.name=<tag> explicitly"),
-        (["outer.name=b", "outer.inner.zv=3"], "Set outer.inner.name=<tag> explicit"),
     ],
 )
 def test_an_implied_variant_is_refused_next_to_another_switch(
