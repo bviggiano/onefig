@@ -24,4 +24,4 @@ __all__ = [
     "tagged_union",
     "unflatten",
 ]
-__version__ = "0.1.4"
+__version__ = "0.1.5"
