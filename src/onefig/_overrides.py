@@ -447,7 +447,7 @@ def resolve_keys(
     """
     walked = list(_iter_full_paths(model, "", switched or {}))
     # A union whose tag is a Literal field yields its tag path twice: once as the
-    # tag, once as that field
+    # tag, once as that field.
     full_paths = list(
         dict.fromkeys(path for path, info in walked if info is not _CLEAR)
     )
