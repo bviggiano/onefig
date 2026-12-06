@@ -27,7 +27,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 from typing_extensions import Self
 
 from onefig._errors import ConfigError
-from onefig._overrides import apply_overrides, resolve_keys
+from onefig._overrides import _tag_paths, apply_overrides, implied_keys, resolve_keys
 from onefig.model import ConfigModel
 
 # Distributions that draw from a numeric [min, max] range.
@@ -252,7 +252,7 @@ class SweepMetric(BaseModel):
 
 
 class EarlyTerminate(BaseModel):
-    """Early-stopping policy for a sweep (wandb currently supports Hyperband)."""
+    """Early-stopping policy for a sweep (wandb supports Hyperband)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -365,6 +365,29 @@ class WandbSweepConfig(ConfigModel):
     def _leaf_parameters(self) -> Iterator[tuple[str, SweepParameter]]:
         return _leaves(self.parameters, "")
 
+    def _joint_problems(self, base: ConfigModel) -> list[str]:
+        """Problems that only the parameters together show, whatever their values.
+
+        Keys that imply conflicting tagged-union variants are such a problem. Each
+        combination of the swept tags is tried, with the other parameters at their
+        first value.
+        """
+        tag_paths = set(_tag_paths(base))
+        leaves = list(self._leaf_parameters())
+        choices = []
+        for path, param in leaves:
+            values = [value for value, _ in param.candidate_values()]
+            choices.append(values if path in tag_paths else values[:1])
+        for combination in product(*choices):
+            trial = base.model_copy(deep=True)
+            try:
+                apply_overrides(trial, dict(zip((p for p, _ in leaves), combination)))
+            except ValidationError:
+                continue  # these values may be invalid together; others need not be
+            except ValueError as exc:
+                return [f"the parameters conflict: {_reason(exc)}"]
+        return []
+
     def validate_against(
         self, base: ConfigModel, *, logged_metrics: Iterable[str] | None = None
     ) -> None:
@@ -379,6 +402,7 @@ class WandbSweepConfig(ConfigModel):
         sweep is fully compatible.
         """
         valid_paths = {path for paths in resolve_keys(base).values() for path in paths}
+        valid_paths.update(implied_keys(base).values())  # each implies its variant
         problems: list[str] = []
         for path, param in self._leaf_parameters():
             if path not in valid_paths:
@@ -394,6 +418,8 @@ class WandbSweepConfig(ConfigModel):
                     problems.append(
                         f"{path} {role}={value!r} is rejected: {_reason(exc)}"
                     )
+        if not problems:
+            problems.extend(self._joint_problems(base))
         if logged_metrics is not None and self.metric is not None:
             names = set(logged_metrics)
             if self.metric.name not in names:

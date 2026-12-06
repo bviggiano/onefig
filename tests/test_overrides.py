@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import sys
+import types
 from argparse import Namespace
 from dataclasses import dataclass
+from typing import Annotated, Literal, Optional, Union
 
 import pytest
-from pydantic import model_validator
+import typing_extensions
+from pydantic import Field, model_validator
 
 from onefig import ConfigError, ConfigModel, tagged_union
+from onefig._completion import completion_candidates
+from onefig._union import field_types
 from onefig.model import FrozenConfigError
 
 
@@ -319,6 +326,7 @@ def test_switch_variant_with_a_field_in_either_order() -> None:
     for args in (
         ["optimizer.name=sgd", "momentum=0.5"],
         ["momentum=0.5", "optimizer.name=sgd"],
+        ["optimizer.momentum=0.5"],  # a field only SGD has implies it
     ):
         cfg = _Trainer()
         cfg.update_from_cli(args)
@@ -373,3 +381,273 @@ def test_switch_on_a_frozen_config_raises_frozen_error() -> None:
     cfg = _Trainer().freeze()
     with pytest.raises(FrozenConfigError):
         cfg.update_from_args({"optimizer.name": "rmsprop"})
+
+
+# ---- Literal-tagged unions: Pydantic's discriminated form, no onefig import ----
+# This module's postponed annotations leave these dataclass fields as strings,
+# which onefig resolves.
+
+
+@dataclass
+class _Ratio:
+    ratio: float
+    name: Literal["ratio"] = "ratio"
+
+
+@dataclass
+class _Steps:
+    steps: int
+    name: Literal["steps"] = "steps"
+
+
+@dataclass
+class _Hold:
+    steps: int
+    until: int = 0
+    # Before Python 3.10.1 this is a different object from ``typing.Literal``.
+    name: typing_extensions.Literal["hold"] = "hold"
+
+
+@dataclass
+class _Cosine:
+    # Optional/Union, not ``|``: Python 3.9 cannot evaluate ``X | Y`` from text
+    warmup: Optional[Union[_Ratio, _Steps]] = None  # noqa: UP007, UP045
+    # Pydantic's explicit form; both variants have ``steps``.
+    pause: Optional[  # noqa: UP045
+        Annotated[Union[_Steps, _Hold], Field(discriminator="name")]  # noqa: UP007
+    ] = None
+    # Resolved through eval_type_backport on Python 3.9, as Pydantic does.
+    note: str | None = None
+
+
+class _Run(ConfigModel):
+    scheduler: _Cosine = _Cosine()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["scheduler.warmup.name=steps", "scheduler.warmup.steps=50"],
+        ["warmup.steps=50", "warmup.name=steps"],  # suffix keys, either order
+    ],
+)
+def test_switch_a_literal_tagged_union(args: list[str]) -> None:
+    cfg = _Run(scheduler=_Cosine(warmup=_Ratio(0.1)))
+    cfg.update_from_cli(args)
+    assert cfg.scheduler.warmup == _Steps(50)
+
+
+def test_set_and_clear_an_optional_literal_tagged_union() -> None:
+    cfg = _Run()
+    cfg.update_from_cli(["warmup.name=ratio", "warmup.ratio=0.2"])
+    assert cfg.scheduler.warmup == _Ratio(0.2)
+    cfg.update_from_cli(["warmup.ratio=0.3"])  # a field of the current variant
+    assert cfg.scheduler.warmup == _Ratio(0.3)
+    cfg.update_from_cli(["scheduler.warmup=null"])
+    assert cfg.scheduler.warmup is None
+
+
+@pytest.mark.parametrize(
+    ("start", "args"),
+    [
+        (_Ratio(0.1), ["warmup.steps=50"]),
+        (_Ratio(0.1), ["scheduler.warmup.steps=50"]),
+        (None, ["warmup.steps=50"]),
+    ],
+)
+def test_a_field_of_one_variant_implies_it(
+    start: _Ratio | None, args: list[str]
+) -> None:
+    cfg = _Run(scheduler=_Cosine(warmup=start))
+    cfg.update_from_cli(args)
+    assert cfg.scheduler.warmup == _Steps(50)
+
+
+def test_a_field_of_several_variants_is_settled_by_the_others() -> None:
+    cfg = _Run()
+    with pytest.raises(ValueError, match="more than one variant.*'hold', 'steps'"):
+        cfg.update_from_cli(["pause.steps=3"])
+    with pytest.raises(ValueError, match="no variant has both"):
+        cfg.update_from_cli(["warmup.steps=3", "warmup.ratio=0.3"])
+    cfg.update_from_cli(["pause.steps=3", "pause.until=4"])  # only Hold has both
+    assert cfg.scheduler.pause == _Hold(3, 4)
+    cfg.update_from_cli(["pause.name=steps", "pause.steps=5"])
+    assert cfg.scheduler.pause == _Steps(5)
+    cfg.update_from_cli(["scheduler.pause=null"])
+    assert cfg.scheduler.pause is None
+
+
+@pytest.mark.parametrize(
+    ("args", "match"),
+    [
+        (["steps=5"], "'steps' not found"),  # implying needs the union's segment
+        (["warmup.steps=5", "warmup.ratio=0.3"], "cannot be set together"),
+        (["warmup.ratio=0.3", "warmup.steps=5"], "cannot be set together"),
+        (["ratio=0.3", "warmup.steps=5"], "cannot be set together"),
+        (["warmup.name=ratio", "warmup.steps=5"], "but scheduler.warmup.name="),
+        (["warmup.name=steps", "warmup.ratio=0.3"], "but scheduler.warmup.name="),
+        (["scheduler.warmup=null", "warmup.ratio=0.3"], "in the same command"),
+        (["warmup.ratio=0.3", "scheduler.warmup=null"], "in the same command"),
+        (["scheduler.warmup=null", "warmup.steps=5"], "in the same command"),
+    ],
+)
+def test_an_unclear_variant_is_refused(args: list[str], match: str) -> None:
+    cfg = _Run(scheduler=_Cosine(warmup=_Ratio(0.1)))
+    with pytest.raises(ValueError, match=match):
+        cfg.update_from_cli(args)
+    assert cfg.scheduler.warmup == _Ratio(0.1)
+
+
+def test_completion_offers_the_keys_that_imply_a_variant() -> None:
+    offered = completion_candidates(_Run(scheduler=_Cosine(warmup=_Ratio(0.1))))
+    assert {"warmup.steps=", "scheduler.warmup.steps=", "pause.until="} <= set(offered)
+    assert "steps=" not in offered and "pause.steps=" not in offered
+    # a full path beats the other unions' suffixes, as when it is applied
+    assert "warmup.steps=" in completion_candidates(_Nested())
+
+
+def test_field_types_resolve_a_name_defined_later(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = types.ModuleType("_later_names")
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    source = """
+from __future__ import annotations
+from dataclasses import dataclass
+
+@dataclass
+class Early:
+    later: Later
+    count: int = 0
+"""
+    exec(source, vars(module))
+    early = vars(module)["Early"]
+    assert field_types(early) == {"later": "Later", "count": int}
+    exec("class Later: ...", vars(module))
+    assert field_types(early) == {"later": vars(module)["Later"], "count": int}
+
+
+# ---- implied variants next to other paths -----------------------------------
+
+
+@dataclass
+class _X:
+    xv: int = 0
+    name: Literal["x"] = "x"
+
+
+@dataclass
+class _Y:
+    yv: int = 0
+    name: Literal["y"] = "y"
+
+
+@dataclass
+class _Z:
+    zv: int = 0
+    name: Literal["z"] = "z"
+
+
+@dataclass
+class _A:
+    inner: Union[_X, _Y] = dataclasses.field(default_factory=_X)  # noqa: UP007
+    name: Literal["a"] = "a"
+
+
+@dataclass
+class _B:
+    inner: Union[_X, _Z] = dataclasses.field(default_factory=_X)  # noqa: UP007
+    b_only: int = 0
+    name: Literal["b"] = "b"
+
+
+@dataclass
+class _Count:
+    warmup: Optional[int] = None  # noqa: UP045
+    steps: int = 0
+
+
+@dataclass
+class _Tally:
+    pause: _Count = dataclasses.field(default_factory=_Count)
+
+
+class _Nested(ConfigModel):
+    outer: Union[_A, _B] = _A()  # noqa: UP007
+    pause: Union[_Ratio, _Hold] = _Ratio(0.1)  # noqa: UP007
+    warmup: Optional[Union[_Ratio, _Steps]] = _Ratio(0.1)  # noqa: UP007, UP045
+    tally: _Tally = _Tally()
+
+
+class _Pair(ConfigModel):
+    first: _Cosine = _Cosine()
+    second: _Cosine = _Cosine()
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        # an inner tag only the new outer variant has
+        (["outer.name=b", "outer.inner.name=z"], ("outer", _B(inner=_Z()))),
+        (["outer.inner.name=z", "outer.name=b"], ("outer", _B(inner=_Z()))),
+        # the tag names the variant; pause.steps is then its full path
+        (["pause.name=hold", "pause.steps=2"], ("pause", _Hold(2))),
+        # a full path beats the suffixes of the other unions' paths
+        (["warmup.steps=5"], ("warmup", _Steps(5))),
+        # an inner variant implied inside an outer one named explicitly
+        (["outer.name=b", "outer.inner.zv=3"], ("outer", _B(inner=_Z(3)))),
+        (["outer.inner.zv=3", "outer.name=b"], ("outer", _B(inner=_Z(3)))),
+        (["outer.name=a", "outer.inner.yv=2"], ("outer", _A(inner=_Y(2)))),
+    ],
+)
+def test_switches_resolve_outermost_first(
+    args: list[str], expected: tuple[str, object]
+) -> None:
+    cfg = _Nested()
+    cfg.update_from_cli(args)
+    assert getattr(cfg, expected[0]) == expected[1]
+
+
+def test_a_clearable_union_does_not_take_over_other_keys() -> None:
+    cfg = _Nested()
+    cfg.update_from_cli(["warmup=7"])  # the suffix of tally.pause.warmup
+    assert cfg.tally.pause.warmup == 7 and cfg.warmup == _Ratio(0.1)
+    cfg.update_from_cli(["warmup=null"])
+    assert cfg.tally.pause.warmup is None and cfg.warmup == _Ratio(0.1)
+    assert "Clear it with warmup=null" not in cfg.format_help()
+
+
+@pytest.mark.parametrize(
+    ("args", "match"),
+    [
+        # pause.steps is tally.pause.steps until pause.until switches ``pause``
+        (["pause.until=4", "pause.steps=2"], "Use the full dotted path"),
+        # an outer variant implied around another union being set
+        (["outer.b_only=2", "outer.inner.name=z"], "Set outer.name=<tag> explicitly"),
+        (["outer.inner.name=y", "outer.b_only=2"], "Set outer.name=<tag> explicitly"),
+        (["outer.b_only=2", "outer.inner.xv=5"], "Set outer.name=<tag> explicitly"),
+    ],
+)
+def test_an_implied_variant_is_refused_next_to_another_switch(
+    args: list[str], match: str
+) -> None:
+    cfg = _Nested()
+    with pytest.raises(ValueError, match=match):
+        cfg.update_from_cli(args)
+    assert cfg == _Nested()
+
+
+@pytest.mark.parametrize(
+    ("args", "match"),
+    [
+        (["warmup.steps=5"], "Ambiguous override key 'warmup.steps'"),
+        ([("first.warmup", {"name": "ratio", "ratio": 0.5})], "only accepts null"),
+    ],
+)
+def test_unclear_union_keys_are_refused(args: list, match: str) -> None:
+    cfg = _Pair()
+    with pytest.raises(ValueError, match=match):
+        if isinstance(args[0], tuple):
+            cfg.update_from_args(dict(args))
+        else:
+            cfg.update_from_cli(args)

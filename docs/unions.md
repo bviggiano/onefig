@@ -122,18 +122,22 @@ dataclass, and fewer than two variants are rejected the same way.
   the new variant's defaults, and the other keys apply to the new variant, in
   any order: `missingness.name=mcar missingness.rate=0.3`. Re-sending the
   current tag keeps the component's values. Shortcuts work as for any key, so
-  `name=mcar` works when only one union is in the config.
+  `name=mcar` works when only one union is in the config. The tag can also be
+  left out when a field only one variant has names it:
+  `missingness.rate=0.3` switches to `mcar` (see [below](#implied-variants)).
+  An optional component is cleared with its full path, `missingness=null`.
 - **Env vars:** `MYAPP_MISSINGNESS__NAME=mcar MYAPP_MISSINGNESS__RATE=0.3`.
 - **Python:** assign an instance, `cfg.missingness = MCARConfig(rate=0.3)`.
 
 `--help` shows the tag at the top of the component's panel, with its choices:
 
 ```
-╭─ missingness ─────────────────────────────────────────────────╮
-│   name : Literal['informative', 'mcar'] = 'informative'        │
-│       Selects the variant; switch with missingness.name=<tag>. │
-│   severity_slope : float = 0.8                                 │
-╰────────────────────────────────────────────────────────────────╯
+╭─ missingness ────────────────────────────────────────────────────╮
+│   name : Literal['informative', 'mcar'] = 'informative'          │
+│       Selects the variant; switch with missingness.name=<tag>,   │
+│       or set a field only one variant has.                       │
+│   severity_slope : float = 0.8                                   │
+╰──────────────────────────────────────────────────────────────────╯
 ```
 
 A wrong tag fails with the valid choices, and a field from another variant is
@@ -143,6 +147,53 @@ reported under the selected one:
 ✗ Config Validation Error in 'SiteConfig' — 1 problem found
 └── missingness  ✗ 'typo' is not a valid name; expected 'informative', 'mcar'
 ```
+
+## Implied variants
+
+A key that names the union and a field of only one variant switches to that
+variant, as if its tag had been given: `missingness.rate=0.3` is
+`missingness.name=mcar missingness.rate=0.3`. The rule is strict, so a key never
+quietly changes meaning:
+
+- A key the current variant already has never switches, and a key that already
+  resolves keeps resolving as before.
+- The key must contain the union's own segment: `missingness.rate` works, a bare
+  `rate` does not.
+- Every other key into the union must be a field of the same variant; keys from
+  different variants, or a tag that disagrees with the implied one, are refused.
+- A field several variants share implies nothing on its own.
+- A variant may be implied inside a union whose tag is given
+  (`scheduler.name=linear warmup.steps=100`), but not around a union that is
+  also set in the same command; then the tag has to be given.
+
+When a variant can't be implied, the error names the keys involved and the tag
+to set.
+
+## Unions without an onefig import
+
+A plain union of models or dataclasses that each declare the same one-value
+`Literal` field `name` is Pydantic's own discriminated union, and onefig treats it
+as a tagged union on the CLI, in `--help`, and in sweeps. This suits configs
+defined where onefig can't be imported:
+
+```python
+@dataclass
+class Ratio:
+    ratio: float
+    name: Literal["ratio"] = "ratio"
+
+@dataclass
+class Steps:
+    steps: int
+    name: Literal["steps"] = "steps"
+
+@dataclass
+class Cosine:
+    warmup: Optional[Union[Ratio, Steps]] = None
+```
+
+`scheduler.warmup.name=steps scheduler.warmup.steps=500`, `warmup.steps=500` and
+`scheduler.warmup=null` all work on a config that holds a `Cosine`.
 
 ## Options
 

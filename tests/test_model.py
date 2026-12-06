@@ -184,22 +184,15 @@ def test_display_uses_config_name(
     assert "experiment_42:" in capsys.readouterr().out
 
 
-def test_save_yaml_roundtrips(tmp_path: Path) -> None:
+@pytest.mark.parametrize("as_path", [Path, str])
+def test_save_yaml_roundtrips(tmp_path: Path, as_path: type) -> None:
     cfg = Cfg(epochs=7, model=Sub(lr=0.5, name="bert"))
     out = tmp_path / "snapshot.yaml"
-    cfg.save_yaml(out)
-    assert out.is_file()
+    cfg.save_yaml(as_path(out))
 
     rebuilt = Cfg.load(out)
     assert rebuilt == cfg
     assert rebuilt.config_name == "snapshot"
-
-
-def test_save_yaml_accepts_string_path(tmp_path: Path) -> None:
-    cfg = Cfg(epochs=2, model=Sub(lr=0.1, name="x"))
-    out = tmp_path / "config.yaml"
-    cfg.save_yaml(str(out))
-    assert out.read_text().strip() != ""
 
 
 def test_commit_hash_captured_on_construction() -> None:

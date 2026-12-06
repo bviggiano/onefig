@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Union
 
 import pytest
 from pydantic import Field, ValidationError
@@ -344,3 +345,51 @@ def test_trials_lists_a_sweeps_trials() -> None:
 def test_trials_refuses_a_sweep_it_cannot_list(cfg: dict, message: str) -> None:
     with pytest.raises(ConfigError, match=message):
         WandbSweepConfig(**cfg).trials()
+
+
+@dataclasses.dataclass
+class _Ratio:
+    ratio: float = 0.1
+    name: Literal["ratio"] = "ratio"
+
+
+@dataclasses.dataclass
+class _Steps:
+    steps: int = 10
+    name: Literal["steps"] = "steps"
+
+
+class _Warmed(ConfigModel):
+    warmup: Union[_Ratio, _Steps] = _Ratio()  # noqa: UP007
+
+
+@pytest.mark.parametrize(
+    ("params", "message"),
+    [
+        ({"warmup.steps": {"values": [5]}}, None),  # implies the steps warmup
+        (
+            {"warmup.steps": {"values": [5]}, "warmup.ratio": {"values": [0.2]}},
+            "cannot be set together",
+        ),
+        (
+            {"warmup.steps": {"values": [5]}, "warmup.name": {"values": ["ratio"]}},
+            "was given",
+        ),
+        (  # every tag is checked, not only the first
+            {
+                "warmup.steps": {"values": [5]},
+                "warmup.name": {"values": ["steps", "ratio"]},
+            },
+            "was given",
+        ),
+    ],
+)
+def test_validate_against_checks_the_parameters_together(
+    params: dict, message: str | None
+) -> None:
+    sweep = WandbSweepConfig.model_validate({"method": "grid", "parameters": params})
+    if message is None:
+        sweep.validate_against(_Warmed())
+        return
+    with pytest.raises(ConfigError, match=message):
+        sweep.validate_against(_Warmed())

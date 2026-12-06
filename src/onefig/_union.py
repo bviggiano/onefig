@@ -9,15 +9,33 @@ The tag belongs to the variant *class*, not its instances: it is a ``ClassVar``
 setting in ``model_fields``, ``--help`` or a constructor call. It is still written
 into every dump (``to_dict``, ``to_flat_dict``, ``save_yaml``, ``diff``), so a
 saved config records which variant it used and loads back to the same one.
+
+A plain union whose variants each declare the tag as a ``Literal`` field
+(``name: Literal["ratio"] = "ratio"``), Pydantic's own discriminated-union form, is
+recognized as a tagged union too, so code that cannot import onefig still gets
+tag switching on the CLI.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import re
+import sys
+import typing
+import weakref
 from collections.abc import Mapping
-from typing import Annotated, Any, Callable, Union, get_args, get_origin
+from typing import (
+    Annotated,
+    Any,
+    Callable,
+    ForwardRef,
+    Union,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
 
+import typing_extensions
 from pydantic import BaseModel, BeforeValidator, Discriminator, Tag, WrapSerializer
 from pydantic.fields import FieldInfo
 
@@ -31,6 +49,8 @@ except ImportError:  # pragma: no cover
 # letter follows it (``UKB|Fields``).
 _WORD_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _CONFIG_SUFFIX = "Config"
+# Before Python 3.10.1, ``typing_extensions.Literal`` is a distinct object.
+_LITERALS = {typing.Literal, typing_extensions.Literal}
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -212,13 +232,100 @@ def union_info(annotation: Any) -> UnionInfo | None:
         for meta in annotation.__metadata__:
             if isinstance(meta, UnionInfo):
                 return meta
-        return None
+        return union_info(get_args(annotation)[0])
     if origin is Union or (UnionType is not None and origin is UnionType):
-        for arg in get_args(annotation):
+        members = [arg for arg in get_args(annotation) if arg is not type(None)]
+        for arg in members:
             found = union_info(arg)
             if found is not None:
                 return found
+        return _literal_union(members)
     return None
+
+
+def _literal_union(members: list[Any]) -> UnionInfo | None:
+    """The union info of variants that each declare ``name`` as a one-value ``Literal``.
+
+    That is Pydantic's own discriminated-union form, which needs no onefig import.
+    Returns ``None`` unless there are two or more variants, every one a model or
+    dataclass with a distinct string tag.
+    """
+    if len(members) < 2:
+        return None
+    variants: dict[str, type] = {}
+    for cls in members:
+        if isinstance(cls, type) and issubclass(cls, BaseModel):
+            field = cls.model_fields.get("name")
+            annotation = field.annotation if field is not None else None
+        elif isinstance(cls, type) and dataclasses.is_dataclass(cls):
+            annotation = field_types(cls).get("name")
+        else:
+            return None
+        values = get_args(annotation) if get_origin(annotation) in _LITERALS else ()
+        if len(values) != 1 or not isinstance(values[0], str) or values[0] in variants:
+            return None
+        variants[values[0]] = cls
+    return UnionInfo(tag="name", variants=variants)
+
+
+def is_config_class(annotation: Any) -> bool:
+    """Whether ``annotation`` is a Pydantic model or dataclass class."""
+    return isinstance(annotation, type) and (
+        issubclass(annotation, BaseModel) or dataclasses.is_dataclass(annotation)
+    )
+
+
+_FIELD_TYPES: weakref.WeakKeyDictionary[type, dict[str, Any]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def field_types(cls: Any) -> dict[str, Any]:
+    """A dataclass's ``__init__`` field annotations, postponed (string) ones resolved.
+
+    Under ``from __future__ import annotations`` a dataclass field's ``type`` is the
+    annotation's source text. Each field resolves on its own, so one that cannot (a
+    name that is not defined yet, say) stays as written without affecting the rest.
+    The result is cached once every field has resolved.
+    """
+    cached = _FIELD_TYPES.get(cls)
+    if cached is not None:
+        return cached
+    types: dict[str, Any] = {}
+    complete = True
+    for f in dataclasses.fields(cls):
+        if not f.init:  # set by the dataclass itself, so never configured
+            continue
+        try:
+            types[f.name] = _resolve(cls, f.name, f.type)
+        except Exception:  # an unresolvable name
+            types[f.name] = f.type
+            complete = False
+    if complete:
+        _FIELD_TYPES[cls] = types
+    return types
+
+
+def _resolve(cls: type, name: str, annotation: Any) -> Any:
+    """Evaluate a field's annotation in the namespace of the class declaring it."""
+    if not isinstance(annotation, str):
+        return annotation
+    owner = next(
+        (base for base in cls.__mro__ if name in vars(base).get("__annotations__", {})),
+        cls,
+    )
+    globalns = vars(sys.modules[owner.__module__])
+    localns = dict(vars(owner))
+    holder = type("_Holder", (), {"__annotations__": {name: annotation}})
+    try:
+        return get_type_hints(holder, globalns, localns, include_extras=True)[name]
+    except TypeError:
+        if sys.version_info >= (3, 10):
+            raise
+        # Python 3.9 cannot evaluate ``X | Y`` text; Pydantic resolves it this way too.
+        from eval_type_backport import eval_type_backport
+
+        return eval_type_backport(ForwardRef(annotation), globalns, localns)
 
 
 def _variant_tag(cls: Any, tag: str) -> str:

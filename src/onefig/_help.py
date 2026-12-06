@@ -1,18 +1,19 @@
 from __future__ import annotations
 
+import dataclasses
 import enum
 import shutil
 import textwrap
 from collections.abc import Sequence
-from typing import Any, Literal, Union, get_args, get_origin
+from typing import Any, Literal, Optional, Union, get_args, get_origin
 
 from pydantic import BaseModel
 from pydantic.fields import FieldInfo
 
 from onefig._diff import MISSING
-from onefig._overrides import resolve_keys
+from onefig._overrides import _union_of, resolve_keys
 from onefig._traits import FieldTrait, trait_text, traits_of
-from onefig._union import UnionInfo, union_info
+from onefig._union import UnionInfo, field_types, is_config_class
 
 try:
     from types import UnionType  # Python 3.10+
@@ -31,9 +32,10 @@ FieldEntry = tuple[str, str, FieldInfo, Any]
 def format_help(model: BaseModel, title: str | None = None) -> str:
     """Render a schema-aware help block for a :class:`ConfigModel` instance.
 
-    Each nested :class:`ConfigModel` becomes its own boxed sub-panel titled
-    by its dotted path; the top panel lists scalar fields directly on the
-    model. When a leaf field name is unambiguous as a CLI override, it is
+    Each nested model or dataclass becomes its own boxed sub-panel titled by
+    its dotted path; the top panel lists scalar fields directly on the model. A
+    tagged union's panel follows its current variant, and an unset optional union
+    is listed by its tag. When a leaf field name is unambiguous as a CLI override, it is
     shown as ``<leaf> (<full.path>)``; otherwise the full dotted path is
     shown alone.
 
@@ -48,8 +50,10 @@ def format_help(model: BaseModel, title: str | None = None) -> str:
     width = _resolve_width()
     text_width = width - 4  # exclude '│ ' on the left and ' │' on the right
 
-    groups = _collect_groups(model)
-    leaf_unique = _leaf_uniqueness(model)
+    groups: list[tuple[str, list[FieldEntry]]] = []
+    keys = resolve_keys(model)
+    _walk(model, "", groups, keys)
+    leaf_unique = {key: len(paths) == 1 for key, paths in keys.items()}
 
     panels: list[str] = []
 
@@ -82,57 +86,110 @@ def _resolve_width() -> int:
     return max(_MIN_WIDTH, min(term, _MAX_WIDTH))
 
 
-def _collect_groups(model: BaseModel) -> list[tuple[str, list[FieldEntry]]]:
-    """Walk the model and return (panel_title, [field entries]) in declaration order.
-
-    The first group has an empty title and contains the top-level scalar
-    fields; subsequent groups are nested ``ConfigModel`` sub-trees keyed by
-    their dotted path.
-    """
-    groups: list[tuple[str, list[FieldEntry]]] = []
-    _walk(model, prefix="", groups=groups)
-    return groups
-
-
 def _walk(
-    model: BaseModel,
+    node: Any,
     prefix: str,
     groups: list[tuple[str, list[FieldEntry]]],
+    keys: dict[str, list[str]],
     lead: Sequence[FieldEntry] = (),
 ) -> None:
+    """Append ``(panel_title, field entries)`` for ``node`` and each nested node.
+
+    A node is a model or dataclass instance. The first group has an empty title and
+    holds the top-level scalar fields; each nested node follows as its own group,
+    titled by its dotted path. ``keys`` are the override keys, from
+    :func:`resolve_keys`. ``lead`` is a tagged union's synthesized tag entry, which
+    replaces a variant's own tag field.
+    """
     local: list[FieldEntry] = list(lead)
-    nested: list[tuple[str, BaseModel, list[FieldEntry]]] = []
-    for name, info in type(model).model_fields.items():
+    lead_names = {entry[0] for entry in lead}
+    nested: list[tuple[str, Any, list[FieldEntry]]] = []
+    for name, info in _field_infos(node):
+        if name in lead_names:
+            continue
         full = f"{prefix}{name}"
-        value = getattr(model, name)
-        if isinstance(value, BaseModel):
-            union = union_info(info)
-            tag_entry = [] if union is None else [_tag_entry(full, info, union, value)]
+        value = getattr(node, name)
+        union, nullable = _union_of(info)
+        if union is not None and value is None:  # an unset optional union
+            label = f"{name}.{union.tag}"
+            local.append(_tag_entry(full, info, union, None, nullable, False, label))
+        elif is_config_class(type(value)):
+            clearable = nullable and keys.get(full) == [full]  # no other key has it
+            tag_entry = (
+                []
+                if union is None
+                else [
+                    _tag_entry(full, info, union, value, nullable, clearable, union.tag)
+                ]
+            )
             nested.append((full, value, tag_entry))
         else:
             local.append((name, full, info, value))
     groups.append((prefix.rstrip("."), local))
     for full, child, child_lead in nested:
-        _walk(child, full + ".", groups, child_lead)
+        _walk(child, full + ".", groups, keys, child_lead)
+
+
+def _field_infos(node: Any) -> list[tuple[str, FieldInfo]]:
+    """A model's fields, or a dataclass's fields described as Pydantic would."""
+    if isinstance(node, BaseModel):
+        return list(type(node).model_fields.items())
+    from onefig._docs import field_docs  # _docs imports this module
+
+    types = field_types(type(node))
+    docs = field_docs(type(node))
+    infos: list[tuple[str, FieldInfo]] = []
+    for f in dataclasses.fields(node):
+        if not f.init:  # set by the dataclass itself, so not a setting
+            continue
+        default: dict[str, Any] = {}
+        if f.default is not dataclasses.MISSING:
+            default["default"] = f.default
+        elif f.default_factory is not dataclasses.MISSING:
+            default["default_factory"] = f.default_factory
+        description = f.metadata.get("description") or docs.get(f.name)
+        info = FieldInfo(annotation=types[f.name], description=description, **default)
+        infos.append((f.name, info))
+    return infos
 
 
 def _tag_entry(
-    full: str, info: FieldInfo, union: UnionInfo, value: BaseModel
+    full: str,
+    info: FieldInfo,
+    union: UnionInfo,
+    value: Any,
+    nullable: bool,
+    clearable: bool,
+    label: str,
 ) -> FieldEntry:
-    """Synthesize the help entry for a tagged union's tag, which is not a field."""
-    default = union.tag_of(info.default) if info.default is not None else None
-    tag_info = FieldInfo(
-        annotation=Literal[tuple(union.variants)],  # type: ignore[arg-type]
-        default=default,
-        description=f"Selects the variant; switch with {full}.{union.tag}=<tag>.",
+    """Synthesize the help entry for a tagged union's tag, which is not a field.
+
+    ``clearable`` says that ``<full>=null`` clears the union. ``label`` names the
+    entry in its panel: the tag in the union's own panel, or ``<field>.<tag>`` for
+    an unset union listed in its parent's.
+    """
+    tags: Any = Literal[tuple(union.variants)]  # type: ignore[valid-type]
+    takes_data = getattr(info, "default_factory_takes_validated_data", False)
+    default = (
+        None
+        if info.is_required() or takes_data  # a default built from the other fields
+        else info.get_default(call_default_factory=True)
     )
-    return (union.tag, f"{full}.{union.tag}", tag_info, union.tag_of(value))
-
-
-def _leaf_uniqueness(model: BaseModel) -> dict[str, bool]:
-    """Map every leaf name to whether it resolves uniquely as a CLI shortcut."""
-    candidates = resolve_keys(model)
-    return {key: len(paths) == 1 for key, paths in candidates.items()}
+    description = (
+        f"Selects the variant; switch with {full}.{union.tag}=<tag>, or set a field "
+        "only one variant has."
+    )
+    if nullable:
+        tags = Optional[tags]
+    if clearable:
+        description += f" Clear it with {full}=null."
+    tag_info = FieldInfo(
+        annotation=tags,
+        default=None if default is None else union.tag_of(default),
+        description=description,
+    )
+    current = None if value is None else union.tag_of(value)
+    return (label, f"{full}.{union.tag}", tag_info, current)
 
 
 def _render_field_lines(
@@ -140,7 +197,7 @@ def _render_field_lines(
     leaf_unique: dict[str, bool],
     text_width: int,
 ) -> list[str]:
-    body_width = max(20, text_width - len(_INDENT))
+    body_width = text_width - len(_INDENT)
     out: list[str] = []
     for idx, (name, full, info, current) in enumerate(fields):
         if idx > 0:
@@ -182,7 +239,7 @@ def _render_entry(
     and differs from ``current``, it follows on its own hang-indented line
     after the description as ``(default: X)``.
     """
-    cont_width = max(20, body_width - len(_HANG))
+    cont_width = body_width - len(_HANG)
 
     head = f"{label} : {type_str} = {current_str}"
     if len(head) <= body_width:
@@ -259,8 +316,6 @@ def _pad(content: str, width: int) -> str:
 def _truncate(line: str, width: int) -> str:
     if len(line) <= width:
         return line
-    if width <= 1:
-        return line[:width]
     return line[: width - 1] + "…"
 
 

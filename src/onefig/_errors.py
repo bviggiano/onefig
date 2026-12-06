@@ -12,7 +12,7 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 
 from onefig._ansi import BOLD, DIM, RED, style
-from onefig._union import UnionInfo, union_info
+from onefig._union import UnionInfo, field_types, is_config_class, union_info
 
 # Prefixes Pydantic prepends when a plain ``ValueError`` / ``AssertionError`` is
 # raised inside a validator; they add no information once the field is named.
@@ -214,7 +214,7 @@ def _child_fields(cls: Any) -> dict[str, tuple[Any, UnionInfo | None]] | None:
     if isinstance(cls, type) and issubclass(cls, BaseModel):
         return {n: (f.annotation, union_info(f)) for n, f in cls.model_fields.items()}
     if dataclasses.is_dataclass(cls):
-        return {f.name: (f.type, union_info(f.type)) for f in dataclasses.fields(cls)}
+        return {name: (t, union_info(t)) for name, t in field_types(cls).items()}
     return None
 
 
@@ -297,11 +297,7 @@ def _field_type(owner: type, field_name: str) -> type | None:
     if not fields or field_name not in fields:
         return None
     annotation = fields[field_name][0]
-    if isinstance(annotation, type) and (
-        issubclass(annotation, BaseModel) or dataclasses.is_dataclass(annotation)
-    ):
-        return annotation
-    return None
+    return annotation if is_config_class(annotation) else None
 
 
 def _source(owner: type, field_name: str | None) -> str | None:

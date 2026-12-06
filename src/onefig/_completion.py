@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import shlex
+from collections.abc import Callable
+from typing import TypeVar
 
 from pydantic import BaseModel
 
-from onefig._overrides import resolve_keys
+from onefig._overrides import implied_keys, resolve_keys
 
 _SPECIAL_FLAGS = ("--show", "--help", "-h")
-SHELLS = ("bash", "zsh", "fish")
+_T = TypeVar("_T")
 
 
 def completion_candidates(model: BaseModel) -> list[str]:
@@ -16,7 +18,9 @@ def completion_candidates(model: BaseModel) -> list[str]:
     Each scalar field contributes its full dotted path suffixed with ``=``
     (e.g. ``"optimizer.lr="``), plus every suffix subpath that resolves
     uniquely, including the bare leaf (``"lr="``). Ambiguous shortcuts are
-    omitted so users aren't shown one the override engine would refuse.
+    omitted so users aren't shown one the override engine would refuse. A key
+    that switches a tagged union by naming a field of one variant only (e.g.
+    ``"optimizer.momentum="``) is offered too.
 
     Special flags (``--show``, ``--help``, ``-h``) round out the list.
 
@@ -28,6 +32,7 @@ def completion_candidates(model: BaseModel) -> list[str]:
     """
     # Ambiguous keys are skipped; their full-path forms are always unique.
     out = [f"{key}=" for key, paths in resolve_keys(model).items() if len(paths) == 1]
+    out.extend(f"{key}=" for key in implied_keys(model))
     out.extend(_SPECIAL_FLAGS)
     return out
 
@@ -51,15 +56,7 @@ def shell_script(shell: str, *, prog: str) -> str:
     Raises:
         ValueError: If ``shell`` isn't one of the supported shells.
     """
-    if shell == "bash":
-        return _bash_script(prog)
-    if shell == "zsh":
-        return _zsh_script(prog)
-    if shell == "fish":
-        return _fish_script(prog)
-    raise ValueError(
-        f"Unsupported shell {shell!r}; expected one of: {', '.join(SHELLS)}."
-    )
+    return _script_for(_SCRIPTS, shell)(prog)
 
 
 def _safe_func_suffix(prog: str) -> str:
@@ -157,15 +154,7 @@ def python_completion_script(shell: str) -> str:
     Raises:
         ValueError: If ``shell`` isn't one of the supported shells.
     """
-    if shell == "bash":
-        return _python_bash_script()
-    if shell == "zsh":
-        return _python_zsh_script()
-    if shell == "fish":
-        return _python_fish_script()
-    raise ValueError(
-        f"Unsupported shell {shell!r}; expected one of: {', '.join(SHELLS)}."
-    )
+    return _script_for(_PYTHON_SCRIPTS, shell)()
 
 
 _PYTHON_NAMES = (
@@ -287,3 +276,25 @@ end
 complete {cmds} -f -a '(__onefig_python_complete)'
 {_BANNER_CLOSE}
 """
+
+
+_SCRIPTS: dict[str, Callable[[str], str]] = {
+    "bash": _bash_script,
+    "zsh": _zsh_script,
+    "fish": _fish_script,
+}
+_PYTHON_SCRIPTS: dict[str, Callable[[], str]] = {
+    "bash": _python_bash_script,
+    "zsh": _python_zsh_script,
+    "fish": _python_fish_script,
+}
+SHELLS = tuple(_SCRIPTS)
+
+
+def _script_for(scripts: dict[str, _T], shell: str) -> _T:
+    """The script renderer for ``shell``, refusing an unsupported one."""
+    if shell not in scripts:
+        raise ValueError(
+            f"Unsupported shell {shell!r}; expected one of: {', '.join(SHELLS)}."
+        )
+    return scripts[shell]

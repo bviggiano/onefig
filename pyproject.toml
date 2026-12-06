@@ -76,7 +76,7 @@ plugins = ["pydantic.mypy"]
 files = ["src"]
 
 [[tool.mypy.overrides]]
-module = "namekit.*"
+module = ["namekit.*", "eval_type_backport"]
 ignore_missing_imports = true
 
 [tool.pydantic-mypy]

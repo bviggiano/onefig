@@ -83,8 +83,8 @@ def format_diff(
 
     use_color = sys.stdout.isatty() if color is None else color
 
-    raw_olds = [_format_value(old) for old, _ in diff.values()]
-    raw_news = [_format_value(new) for _, new in diff.values()]
+    raw_olds = [repr(old) for old, _ in diff.values()]
+    raw_news = [repr(new) for _, new in diff.values()]
 
     key_width = max(len(k) for k in diff)
     old_width = max(len(s) for s in raw_olds)
@@ -140,7 +140,7 @@ def format_against_defaults(
     key_width = max(len(k) for k in keys)
 
     overridden_olds = [
-        _format_value(shown(k, defaults[k]))
+        repr(shown(k, defaults[k]))
         for k in keys
         if k in defaults and defaults[k] != current[k]
     ]
@@ -157,18 +157,12 @@ def format_against_defaults(
             lines.append(f"  {key_col}  {value_styled}")
         else:
             # Overridden — default in red, current in green.
-            default_repr = _format_value(shown(key, defaults.get(key, MISSING)))
+            default_repr = repr(shown(key, defaults.get(key, MISSING)))
             old_padded = default_repr.ljust(old_width)
             old_styled = style(old_padded, RED, enabled=use_color)
             new_styled = style(cur_repr, GREEN, enabled=use_color)
             lines.append(f"  {key_col}  {old_styled}  →  {new_styled}")
     return "\n".join(lines)
-
-
-def _format_value(value: Any) -> str:
-    if value is MISSING:
-        return "<MISSING>"
-    return repr(value)
 
 
 def _style_value(text: str, value: Any, color_code: str, *, enabled: bool) -> str:

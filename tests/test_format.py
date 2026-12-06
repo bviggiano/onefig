@@ -5,30 +5,24 @@ import pytest
 from onefig import ConfigError, ConfigModel, flatten, unflatten
 
 
-def test_flatten_simple() -> None:
-    assert flatten({"a": 1, "b": {"c": 2}}) == {"a": 1, "b.c": 2}
-
-
-def test_flatten_list_of_scalars() -> None:
-    assert flatten({"tags": ["x", "y"]}) == {"tags.0": "x", "tags.1": "y"}
-
-
-def test_flatten_list_of_dicts() -> None:
-    data = {"layers": [{"size": 768}, {"size": 1024}]}
-    assert flatten(data) == {"layers.0.size": 768, "layers.1.size": 1024}
-
-
-def test_unflatten_simple() -> None:
-    assert unflatten({"a": 1, "b.c": 2}) == {"a": 1, "b": {"c": 2}}
-
-
-def test_unflatten_list_of_scalars() -> None:
-    assert unflatten({"tags.0": "x", "tags.1": "y"}) == {"tags": ["x", "y"]}
-
-
-def test_unflatten_list_of_dicts() -> None:
-    flat = {"layers.0.size": 768, "layers.1.size": 1024}
-    assert unflatten(flat) == {"layers": [{"size": 768}, {"size": 1024}]}
+@pytest.mark.parametrize(
+    ("nested", "flat"),
+    [
+        ({"a": 1, "b": {"c": 2}}, {"a": 1, "b.c": 2}),
+        ({"tags": ["x", "y"]}, {"tags.0": "x", "tags.1": "y"}),
+        (
+            {"layers": [{"size": 768}, {"size": 1024}]},
+            {"layers.0.size": 768, "layers.1.size": 1024},
+        ),
+        (
+            {"a": {"b": {"c": {"d": 1, "e": [{"f": 2}, {"f": 3}]}}}, "g": [10, 20]},
+            {"a.b.c.d": 1, "a.b.c.e.0.f": 2, "a.b.c.e.1.f": 3, "g.0": 10, "g.1": 20},
+        ),
+    ],
+)
+def test_flatten_and_unflatten_are_inverses(nested: dict, flat: dict) -> None:
+    assert flatten(nested) == flat
+    assert unflatten(flat) == nested
 
 
 def test_unflatten_handles_out_of_order_indices() -> None:
@@ -50,36 +44,6 @@ def test_unflatten_duplicate_path_raises() -> None:
     # `"a.b"` makes node["a"] a dict; then `"a"` tries to overwrite it.
     with pytest.raises(ValueError, match="Duplicate"):
         unflatten({"a.b": 1, "a": 2})
-
-
-def test_roundtrip_dict_only() -> None:
-    data = {
-        "epochs": 10,
-        "model": {"name": "bert", "hidden_size": 768},
-        "optimizer": {"name": "adamw", "lr": 1e-4},
-    }
-    assert unflatten(flatten(data)) == data
-
-
-def test_roundtrip_with_list_of_scalars() -> None:
-    data = {"epochs": 3, "tags": ["alpha", "beta", "gamma"]}
-    assert unflatten(flatten(data)) == data
-
-
-def test_roundtrip_with_list_of_dicts() -> None:
-    data = {
-        "name": "x",
-        "layers": [{"size": 768, "kind": "attn"}, {"size": 1024, "kind": "ffn"}],
-    }
-    assert unflatten(flatten(data)) == data
-
-
-def test_roundtrip_deeply_nested() -> None:
-    data = {
-        "a": {"b": {"c": {"d": 1, "e": [{"f": 2}, {"f": 3}]}}},
-        "g": [10, 20, 30],
-    }
-    assert unflatten(flatten(data)) == data
 
 
 # ---------------------------------------------------------------------------
